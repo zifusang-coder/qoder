@@ -268,6 +268,11 @@ export function canEditWorkflow(role: Role): boolean {
   return isAdmin(role);
 }
 
+/** DELETE /workflows/{id} 是软归档（admin_access），隐藏列表但保留运行历史。 */
+export function canDeleteWorkflow(role: Role): boolean {
+  return isAdmin(role);
+}
+
 export function canRunWorkflow(role: Role, hasPublished: boolean): boolean {
   return canWrite(role) && hasPublished;
 }

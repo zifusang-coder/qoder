@@ -251,7 +251,7 @@ npm --prefix web run test:e2e
 
 ### Phase 3 多租户 SaaS 基础
 
-- **租户生命周期**：新增 `tenants` 表与平台管理员权限位；平台管理员可创建/改名/停用/启用/删除租户，创建时同步开通 owner 账号并返回一次性临时密码。不提供公开注册。删除租户要求先停用、再输入租户标识确认，会清空该租户的业务数据，且不能删除自己所在的租户。
+- **租户生命周期**：新增 `tenants` 表与平台管理员权限位；平台管理员可创建/改名/停用/启用/删除租户，创建时同步开通 owner 账号并返回一次性临时密码。不提供公开注册。删除租户需输入租户标识确认（无需先停用），会清空该租户的业务数据，且不能删除自己所在的租户。
 - **四级角色**：`viewer < editor < admin < owner`。viewer 只读；editor 可创作、跑技能、生成媒体、导入数据、导出与创建发布任务；admin 可管理发布账号、审核/执行/排期发布、管理模型设置；owner 可管理成员与租户信息。平台管理员与业务角色解耦，即使角色为 viewer 仍可管理租户。
 - **成员管理**：owner 可创建成员、改角色、停用/启用/永久删除；临时密码只返回一次，首次登录强制改密；最后一名 owner 不可被降级或停用，不能修改自己的角色或停用自己。永久删除只允许对已停用成员执行，且不能删除自己。
 - **会话失效**：JWT 增加 `ver` 声明并与 `users.token_version` 比对；改密、改角色、停用用户、停用租户都会使旧 token 立即失效。
@@ -272,7 +272,7 @@ PATCH/DELETE     /api/members/{id}
 DELETE           /api/members/{id}/permanent      # 仅限已停用成员
 GET/POST         /api/tenants
 PATCH            /api/tenants/{id}
-DELETE           /api/tenants/{id}                # 需先停用，body 传 {"confirm_slug": "..."}
+DELETE           /api/tenants/{id}                # body 传 {"confirm_slug": "..."}
 GET              /api/audit-logs
 POST             /api/auth/change-password
 GET/POST/PATCH   /api/billing/plans                # 套餐目录与维护（平台管理员）
@@ -298,7 +298,9 @@ Phase 3/4 已知限制：一人一租户；无公开注册与在线支付（套�
 - `DELETE /api/profiles/{id}`：删除账号画像并级联删除其记忆；引用该画像的项目保留，`profile_id` 置空。审计记录 `profile.delete`。
 - `DELETE /api/accounts/{id}/permanent`：仅 admin 及以上；账号须已停用，且没有发布记录，否则返回 409。审计记录 `account.delete`。
 - `DELETE /api/members/{id}/permanent`：仅 owner；成员须已停用，不能删除自己，也不能删除最后一名 owner。审计记录 `member.delete`。
-- `DELETE /api/tenants/{id}`：仅平台管理员；须先停用并提交 `{"confirm_slug": "<租户标识>"}`，不能删除自己所在租户。会按表清理该租户全部业务数据（成员、项目、内容、媒体、账号、密钥、审计、计费账单 `billing_statements` 等）后删除租户本身，审计记录写入操作者所属租户。
+- `DELETE /api/tenants/{id}`：仅平台管理员；提交 `{"confirm_slug": "<租户标识>"}` 即可删除（无需先停用），不能删除自己所在租户。会按表清理该租户全部业务数据（成员、项目、内容、媒体、账号、密钥、审计、计费账单 `billing_statements` 等）后删除租户本身，审计记录写入操作者所属租户。
+- `DELETE /api/workflows/{id}`：admin 及以上；软归档，从列表隐藏但保留运行历史与审计（`workflow.update`，`archived: true`）；存在活跃运行时返回 409 `workflow_run_active`。
+- `DELETE /api/agent/runs/{id}`：仅限已结束（成功/失败/取消）的运行，创建人本人或 admin 及以上；级联删除步骤、审批、团队运行与黑板记录，审计记录 `agent.run.delete`。
 - 删除只清理数据库记录，不回收对象存储中的文件；需要节省存储时另行清理 `outputs/` 或存储桶。
 - 产物写入 `outputs/<project_id>/`（项目内容）或 `outputs/adhoc/<tenant_id>/<run>/`（技能与对话临时产物），不进版本库。
 - 后处理脚本以独立子进程运行，初始工作目录设为技能目录，环境变量白名单、默认 30 秒超时、无 shell；这不是 OS 级隔离，多租户生产环境应把执行放到容器或沙箱（见 [skills/README.md](../skills/README.md) 的治理清单）。

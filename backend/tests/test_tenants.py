@@ -180,7 +180,7 @@ async def test_tenant_operations_are_audited(
     assert len(updates) == 1
 
 
-async def test_delete_tenant_requires_suspend_and_slug_confirmation(
+async def test_delete_tenant_directly_with_slug_confirmation(
     auth_client, auth_headers, db_session
 ):
     from sqlalchemy import func
@@ -204,22 +204,6 @@ async def test_delete_tenant_requires_suspend_and_slug_confirmation(
     )
     await db_session.commit()
 
-    early = await auth_client.request(
-        "DELETE",
-        f"/api/tenants/{tenant_id}",
-        headers=auth_headers,
-        json={"confirm_slug": "customer-a"},
-    )
-    assert early.status_code == 409
-    assert early.json()["code"] == "tenant_not_suspended"
-
-    suspended = await auth_client.patch(
-        f"/api/tenants/{tenant_id}",
-        headers=auth_headers,
-        json={"status": "suspended"},
-    )
-    assert suspended.status_code == 200
-
     wrong = await auth_client.request(
         "DELETE",
         f"/api/tenants/{tenant_id}",
@@ -229,6 +213,7 @@ async def test_delete_tenant_requires_suspend_and_slug_confirmation(
     assert wrong.status_code == 409
     assert wrong.json()["code"] == "slug_mismatch"
 
+    # 活跃租户无需先停用，凭租户标识直接删除。
     deleted = await auth_client.request(
         "DELETE",
         f"/api/tenants/{tenant_id}",

@@ -34,6 +34,7 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   "member.disable": "停用成员",
   "tenant.create": "创建租户",
   "tenant.update": "更新租户",
+  "tenant.delete": "删除租户",
   "account.create": "创建发布账号",
   "account.update": "更新发布账号",
   "account.revoke": "停用发布账号",
@@ -49,6 +50,8 @@ export const AUDIT_ACTION_LABELS: Record<string, string> = {
   "publish.auto_fail": "定时发布失败",
   "media.create": "创建媒体任务",
   "media.retry": "重试媒体任务",
+  "content.delete": "删除内容",
+  "agent.run.delete": "删除助理运行",
 };
 
 export function auditActionLabel(action: string): string {

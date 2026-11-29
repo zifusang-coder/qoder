@@ -85,6 +85,7 @@ export default function Publish() {
   const [scheduleDraft, setScheduleDraft] = useState("");
   const [previewOpen, setPreviewOpen] = useState("");
   const [cancelingId, setCancelingId] = useState("");
+  const [confirmDeleteJob, setConfirmDeleteJob] = useState("");
   const quickSlots = slotSuggestions(new Date()).slice(0, 6);
 
   const jobs = useQuery({
@@ -186,6 +187,28 @@ export default function Publish() {
     onError: (err, variables) => {
       setFeedback({
         jobId: variables.job.id,
+        kind: "error",
+        text: errorText(err),
+      });
+    },
+  });
+
+  const deleteContent = useMutation({
+    // 删除文章会级联清掉它在此页的全部发布任务与事件。
+    mutationFn: ({ contentId }: { contentId: string; jobId: string }) =>
+      api<void>(`/contents/${contentId}`, { method: "DELETE" }),
+    onSuccess: (_data, variables) => {
+      setConfirmDeleteJob("");
+      setFeedback({
+        jobId: variables.jobId,
+        kind: "ok",
+        text: "已删除文章及其全部发布任务",
+      });
+      void qc.invalidateQueries({ queryKey: ["jobs"] });
+    },
+    onError: (err, variables) => {
+      setFeedback({
+        jobId: variables.jobId,
         kind: "error",
         text: errorText(err),
       });
@@ -391,6 +414,43 @@ export default function Publish() {
                   >
                     {previewOpen === job.id ? "收起预览" : "预览"}
                   </button>
+                  {canWrite &&
+                    (confirmDeleteJob === job.id ? (
+                      <span className="flex flex-wrap items-center gap-2 rounded border border-coral-100 px-3 py-1.5 text-sm text-coral-600">
+                        删除文章「{job.content_title || "未命名"}」会一并删除它的全部发布任务与事件
+                        <button
+                          type="button"
+                          className="rounded bg-coral-600 px-2 py-1 text-xs font-medium text-white hover:bg-coral-700 disabled:opacity-50"
+                          disabled={deleteContent.isPending}
+                          onClick={() =>
+                            deleteContent.mutate({
+                              contentId: job.content_id,
+                              jobId: job.id,
+                            })
+                          }
+                        >
+                          {deleteContent.isPending ? "删除中…" : "确认删除"}
+                        </button>
+                        <button
+                          type="button"
+                          className="rounded px-2 py-1 text-xs text-ink-500 hover:text-ink-900"
+                          onClick={() => setConfirmDeleteJob("")}
+                        >
+                          取消
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="rounded border border-coral-100 px-4 py-2 text-sm text-coral-600 hover:border-coral-600"
+                        onClick={() => {
+                          setFeedback(null);
+                          setConfirmDeleteJob(job.id);
+                        }}
+                      >
+                        删除文章
+                      </button>
+                    ))}
                   {canAct && action ? (
                     <button
                       type="button"

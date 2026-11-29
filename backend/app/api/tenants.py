@@ -309,8 +309,6 @@ async def delete_tenant(
         raise AppError("not_found", "租户不存在", 404)
     if tenant.id == user.tenant_id:
         raise AppError("cannot_delete_self", "不能删除自己的租户", 409)
-    if tenant.status != "suspended":
-        raise AppError("tenant_not_suspended", "请先停用租户再删除", 409)
     if payload.confirm_slug != tenant.slug:
         raise AppError("slug_mismatch", "租户标识不匹配", 409)
 

@@ -44,7 +44,7 @@ export function canDeleteTenant(
   tenant: { id: string; status: string },
   currentTenantId: string,
 ): boolean {
-  return tenant.status === "suspended" && tenant.id !== currentTenantId;
+  return tenant.id !== currentTenantId;
 }
 
 export interface PlanOption {

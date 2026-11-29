@@ -62,6 +62,7 @@ export default function ProjectDetail() {
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [openVersions, setOpenVersions] = useState("");
+  const [confirmDeleteContent, setConfirmDeleteContent] = useState("");
   const [sourceId, setSourceId] = useState("");
   const [targetPlatform, setTargetPlatform] = useState("xiaohongshu");
   const [jobNotice, setJobNotice] = useState<Notice | null>(null);
@@ -184,6 +185,23 @@ export default function ProjectDetail() {
         kind: "ok",
         text: `已为「${content.title || "未命名内容"}」创建发布任务（${jobStatusLabel(job.status)}）`,
       });
+    },
+    onError: (err) => setJobNotice({ kind: "error", text: errorText(err) }),
+  });
+
+  const deleteContent = useMutation({
+    // 内容删除级联清掉版本与发布任务（publish_jobs / publish_events）。
+    mutationFn: (contentId: string) =>
+      api<void>(`/contents/${contentId}`, { method: "DELETE" }),
+    onSuccess: (_data, contentId) => {
+      setConfirmDeleteContent("");
+      setJobNotice(null);
+      if (openVersions === contentId) setOpenVersions("");
+      qc.setQueryData<Content[]>(["contents", projectId], (items) =>
+        items?.filter((item) => item.id !== contentId),
+      );
+      qc.invalidateQueries({ queryKey: ["contents", projectId] });
+      qc.invalidateQueries({ queryKey: ["jobs"] });
     },
     onError: (err) => setJobNotice({ kind: "error", text: errorText(err) }),
   });
@@ -875,6 +893,35 @@ export default function ProjectDetail() {
                     >
                       {pending ? "创建中…" : "创建发布任务"}
                     </button>
+                    {canWrite &&
+                      (confirmDeleteContent === content.id ? (
+                        <span className="flex flex-wrap items-center gap-2 rounded border border-coral-100 px-3 py-1.5 text-xs text-coral-600">
+                          文章、版本与关联发布任务删除后无法恢复
+                          <button
+                            type="button"
+                            className="rounded bg-coral-600 px-2 py-1 text-xs font-medium text-white hover:bg-coral-700 disabled:opacity-50"
+                            disabled={deleteContent.isPending}
+                            onClick={() => deleteContent.mutate(content.id)}
+                          >
+                            {deleteContent.isPending ? "删除中…" : "确认删除"}
+                          </button>
+                          <button
+                            type="button"
+                            className="rounded px-2 py-1 text-xs text-ink-500 hover:text-ink-900"
+                            onClick={() => setConfirmDeleteContent("")}
+                          >
+                            取消
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="rounded border border-coral-100 px-3 py-1.5 text-sm text-coral-600 hover:border-coral-600"
+                          onClick={() => setConfirmDeleteContent(content.id)}
+                        >
+                          删除文章
+                        </button>
+                      ))}
                   </div>
                 </div>
 

@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import {
   agentStatusLabel,
   artifactLink,
+  canDeleteRun,
   usageTokens,
   type AgentRun,
 } from "../agent";
@@ -18,7 +19,10 @@ export default function TeamRunDetailPage() {
   const { id } = useParams();
   const { user: me } = useAuth();
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const [cancelError, setCancelError] = useState("");
+  const [deleteError, setDeleteError] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [note, setNote] = useState("");
   const [decideError, setDecideError] = useState("");
   const detail = useQuery({
@@ -42,6 +46,16 @@ export default function TeamRunDetailPage() {
       void queryClient.invalidateQueries({ queryKey: ["team-run", id] });
     },
     onError: (err) => setCancelError(errorText(err)),
+  });
+  const deleteRun = useMutation({
+    // 父运行的删除会级联清掉子运行、审批和黑板记录。
+    mutationFn: () => api<void>(`/agent/runs/${id}`, { method: "DELETE" }),
+    onSuccess: () => {
+      queryClient.removeQueries({ queryKey: ["team-run", id] });
+      void queryClient.invalidateQueries({ queryKey: ["agent-runs"] });
+      navigate("/assistant");
+    },
+    onError: (err) => setDeleteError(errorText(err)),
   });
   const decide = useMutation({
     mutationFn: (input: { id: string; decision: "approve" | "reject" }) =>
@@ -76,19 +90,51 @@ export default function TeamRunDetailPage() {
         {run.error_code && (
           <p className="text-sm text-coral-700">{run.error_code}：{run.error_message}</p>
         )}
-        {me && canCancelTeamRun(run, me) && (
-          <div>
-            <button
-              type="button"
-              className="btn-secondary"
-              disabled={cancelRun.isPending}
-              onClick={() => cancelRun.mutate()}
-            >
-              取消任务
-            </button>
+        {me && (canCancelTeamRun(run, me) || canDeleteRun(run, me)) && (
+          <div className="flex flex-wrap items-center gap-2">
+            {canCancelTeamRun(run, me) && (
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={cancelRun.isPending}
+                onClick={() => cancelRun.mutate()}
+              >
+                取消任务
+              </button>
+            )}
+            {canDeleteRun(run, me) &&
+              (confirmDelete ? (
+                <span className="flex flex-wrap items-center gap-2 rounded border border-coral-100 px-3 py-1.5 text-xs text-coral-600">
+                  团队运行、子运行与黑板记录删除后无法恢复
+                  <button
+                    type="button"
+                    className="rounded bg-coral-600 px-2 py-1 text-xs font-medium text-white hover:bg-coral-700 disabled:opacity-50"
+                    disabled={deleteRun.isPending}
+                    onClick={() => deleteRun.mutate()}
+                  >
+                    {deleteRun.isPending ? "删除中…" : "确认删除"}
+                  </button>
+                  <button
+                    type="button"
+                    className="rounded px-2 py-1 text-xs text-ink-500 hover:text-ink-900"
+                    onClick={() => setConfirmDelete(false)}
+                  >
+                    取消
+                  </button>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="rounded border border-coral-100 px-3 py-1.5 text-xs text-coral-600 hover:border-coral-600"
+                  onClick={() => setConfirmDelete(true)}
+                >
+                  删除任务
+                </button>
+              ))}
           </div>
         )}
         {cancelError && <p className="text-sm text-coral-700">{cancelError}</p>}
+        {deleteError && <p className="text-sm text-coral-700">{deleteError}</p>}
       </header>
 
       {children.some((child) => child.pending_approval) && (

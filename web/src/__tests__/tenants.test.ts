@@ -92,10 +92,12 @@ describe("tenant status actions", () => {
     expect(canEnableTenant({ status: "active" })).toBe(false);
   });
 
-  it("allows deleting only suspended tenants other than the current one", () => {
+  // 后端不再要求先停用，凭租户标识确认即可删除。
+  it("allows deleting any tenant other than the current one", () => {
     expect(canDeleteTenant({ id: "t2", status: "suspended" }, "t1")).toBe(true);
+    expect(canDeleteTenant({ id: "t2", status: "active" }, "t1")).toBe(true);
     expect(canDeleteTenant({ id: "t1", status: "suspended" }, "t1")).toBe(false);
-    expect(canDeleteTenant({ id: "t2", status: "active" }, "t1")).toBe(false);
+    expect(canDeleteTenant({ id: "t1", status: "active" }, "t1")).toBe(false);
   });
 
   it("labels tenant status", () => {

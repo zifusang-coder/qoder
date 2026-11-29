@@ -4,6 +4,7 @@ import {
   approvalSourceLabel,
   canCancelWorkflowRun,
   canDecideWorkflowApproval,
+  canDeleteWorkflow,
   canEditWorkflow,
   canResumeWorkflowRun,
   canRunWorkflow,
@@ -263,6 +264,14 @@ describe("权限助手", () => {
     expect(canEditWorkflow("editor")).toBe(false);
     expect(canEditWorkflow("admin")).toBe(true);
     expect(canEditWorkflow("owner")).toBe(true);
+  });
+
+  // DELETE /workflows/{id} 是归档（admin_access），与编辑权限一致。
+  it("只有 admin/owner 能删除（归档）工作流", () => {
+    expect(canDeleteWorkflow("viewer")).toBe(false);
+    expect(canDeleteWorkflow("editor")).toBe(false);
+    expect(canDeleteWorkflow("admin")).toBe(true);
+    expect(canDeleteWorkflow("owner")).toBe(true);
   });
 
   it("运行需要写权限且已有发布版本", () => {

@@ -7,6 +7,7 @@ import {
   canCancelRun,
   canCreateRun,
   canDecideApproval,
+  canDeleteRun,
   canRetryRun,
   firstLine,
   formatElapsed,
@@ -223,6 +224,25 @@ describe("permissions", () => {
     expect(canRetryRun("running", "editor")).toBe(false);
     expect(canRetryRun("waiting_approval", "editor")).toBe(false);
     expect(canRetryRun("succeeded", "owner")).toBe(false);
+  });
+
+  // Mirrors DELETE /agent/runs/{id}: terminal runs only, creator or admin+.
+  it("lets the creator or an admin delete a terminal run", () => {
+    const done = { status: "succeeded", user_id: "u1" };
+    expect(canDeleteRun(done, { id: "u1", role: "editor" })).toBe(true);
+    expect(canDeleteRun({ status: "failed", user_id: "u1" }, { id: "u1", role: "editor" })).toBe(true);
+    expect(canDeleteRun({ status: "cancelled", user_id: "u1" }, { id: "u1", role: "editor" })).toBe(true);
+    expect(canDeleteRun(done, { id: "u2", role: "admin" })).toBe(true);
+    expect(canDeleteRun(done, { id: "u2", role: "owner" })).toBe(true);
+    expect(canDeleteRun(done, { id: "u2", role: "editor" })).toBe(false);
+    expect(canDeleteRun(done, { id: "u2", role: "viewer" })).toBe(false);
+  });
+
+  it("never lets anyone delete a run that is still active", () => {
+    for (const status of ["queued", "running", "waiting_approval"]) {
+      expect(canDeleteRun({ status, user_id: "u1" }, { id: "u1", role: "editor" })).toBe(false);
+      expect(canDeleteRun({ status, user_id: "u1" }, { id: "u2", role: "owner" })).toBe(false);
+    }
   });
 });
 
