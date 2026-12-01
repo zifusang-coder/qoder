@@ -1,0 +1,156 @@
+import uuid
+from datetime import date
+
+import httpx
+import pytest
+import respx
+from httpx import Response
+from sqlalchemy import select
+
+from app.models.analytics import AnalyticsSnapshot
+from app.models.base import DEFAULT_TENANT_ID
+from app.models.project import Content, Project
+from app.services.wechat_metrics import (
+    WECHAT_METRIC_MAP,
+    fetch_article_summary,
+    fetch_article_total,
+    stable_access_token,
+    upsert_wechat_metrics,
+)
+
+TOKEN_URL = "https://api.weixin.qq.com/cgi-bin/stable_token"
+SUMMARY_URL = "https://api.weixin.qq.com/datacube/getarticlesummary"
+TOTAL_URL = "https://api.weixin.qq.com/datacube/getarticletotal"
+
+
+async def _seed_content_id(db_session) -> uuid.UUID:
+    # 快照外键指向 contents.id，先落一条真实内容行
+    project = Project(title="数据回收项目")
+    db_session.add(project)
+    await db_session.flush()
+    content_id = uuid.uuid4()
+    db_session.add(
+        Content(id=content_id, project_id=project.id, platform="wechat")
+    )
+    await db_session.commit()
+    return content_id
+
+
+def test_metric_map_locked():
+    assert WECHAT_METRIC_MAP == {
+        "int_page_read_user": "views",
+        "like_user": "likes",
+        "share_user": "shares",
+        "add_to_fav_user": "saves",
+    }
+
+
+@respx.mock
+async def test_stable_token_and_summary_fetch():
+    respx.post(TOKEN_URL).mock(
+        return_value=Response(200, json={"access_token": "T0"})
+    )
+    respx.get(SUMMARY_URL).mock(
+        return_value=Response(
+            200,
+            json={
+                "list": [
+                    {
+                        "ref_date": "2026-11-25",
+                        "msgid": "10000",
+                        "title": "储能行业十五五",
+                        "int_page_read_user": 8,
+                        "like_user": 2,
+                        "share_user": 1,
+                        "add_to_fav_user": 3,
+                    }
+                ]
+            },
+        )
+    )
+    async with httpx.AsyncClient() as client:
+        token = await stable_access_token(client, {"app_id": "a", "app_secret": "s"})
+        assert token == "T0"
+        rows = await fetch_article_summary(client, token, "2026-11-25", "2026-11-25")
+    assert rows[0]["title"] == "储能行业十五五"
+    assert rows[0]["int_page_read_user"] == 8
+
+
+@respx.mock
+async def test_fetch_total_denied_code_raised():
+    respx.get(TOTAL_URL).mock(
+        return_value=Response(200, json={"errcode": 48001, "errmsg": "api unauthorized"})
+    )
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(Exception) as exc_info:
+            await fetch_article_total(client, "T0", "2026-11-25", "2026-11-25")
+    assert "48001" in str(exc_info.value)
+    assert "T0" not in str(exc_info.value)
+
+
+async def test_upsert_merges_fields_and_preserves_comments(db_session):
+    content_id = await _seed_content_id(db_session)
+    db_session.add(
+        AnalyticsSnapshot(
+            tenant_id=DEFAULT_TENANT_ID,
+            content_id=content_id,
+            platform="wechat",
+            captured_at=date(2026, 11, 25),
+            views=1,
+            likes=1,
+            comments=7,
+            shares=1,
+            saves=1,
+            followers_delta=9,
+        )
+    )
+    await db_session.commit()
+
+    upserted = await upsert_wechat_metrics(
+        db_session,
+        DEFAULT_TENANT_ID,
+        [
+            {
+                "content_id": content_id,
+                "captured_at": date(2026, 11, 25),
+                "views": 10,
+                "likes": 4,
+                "shares": 2,
+                "saves": 5,
+                "raw": {"source": "wechat_api", "msgid": "10000"},
+            }
+        ],
+    )
+    assert upserted == 1
+    row = (
+        await db_session.execute(select(AnalyticsSnapshot))
+    ).scalars().first()
+    assert (row.views, row.likes, row.shares, row.saves) == (10, 4, 2, 5)
+    assert row.comments == 7  # 已存在行保留
+    assert row.followers_delta == 9  # 已存在行保留
+    assert row.raw == {"source": "wechat_api", "msgid": "10000"}
+
+
+async def test_upsert_inserts_zero_for_missing_fields(db_session):
+    content_id = await _seed_content_id(db_session)
+    await upsert_wechat_metrics(
+        db_session,
+        DEFAULT_TENANT_ID,
+        [
+            {
+                "content_id": content_id,
+                "captured_at": date(2026, 11, 26),
+                "views": 3,
+                "likes": 0,
+                "shares": 0,
+                "saves": 0,
+                "raw": {"source": "wechat_api"},
+            }
+        ],
+    )
+    row = (
+        await db_session.execute(select(AnalyticsSnapshot))
+    ).scalars().first()
+    assert row.comments == 0  # 新行写 0
+    assert row.followers_delta == 0
+    assert row.platform == "wechat"
