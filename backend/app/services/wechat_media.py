@@ -1,7 +1,9 @@
 """公众号永久素材上传与正文图片回链替换。"""
 
 import hashlib
+import ipaddress
 import re
+from urllib.parse import urlparse
 
 import httpx
 
@@ -9,7 +11,81 @@ from app.publish.base import PublishError
 
 MATERIAL_URL = "https://api.weixin.qq.com/cgi-bin/material/add_material"
 TIMEOUT = 30.0
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 单张下载上限 10 MiB
+
+# IP 字面量黑名单：环回/私网/保留/文档/共享地址段 + IPv6 对应段。
+# 只查字面量与 localhost/.local，不做 DNS 解析（解析到内网不在本期范围）。
+_BLOCKED_NETWORKS = [
+    ipaddress.ip_network(net)
+    for net in (
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.0.0.0/24",
+        "192.0.2.0/24",
+        "192.88.99.0/24",
+        "192.168.0.0/16",
+        "198.18.0.0/15",
+        "198.51.100.0/24",
+        "203.0.113.0/24",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "::/128",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+        "2001:db8::/32",
+    )
+]
+
 _IMG_SRC_RE = re.compile(r'<img\s+src="([^"]+)"')
+
+
+def _remote_source_blocked(src: str) -> bool:
+    """非 http(s)、localhost/.local 或私网/保留 IP 字面量的远程源一律拒绝。"""
+    try:
+        parsed = urlparse(src)
+    except ValueError:
+        return True
+    if parsed.scheme not in ("http", "https"):
+        return True
+    host = (parsed.hostname or "").lower().strip(".")
+    if not host:
+        return True
+    if host in ("localhost", "local") or host.endswith((".localhost", ".local")):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False  # DNS 名称：不做解析（范围外）
+    return any(ip in net for net in _BLOCKED_NETWORKS)
+
+
+async def _download_remote_image(client: httpx.AsyncClient, src: str) -> bytes:
+    """下载远程图片：限流体积上限并校验 Content-Type。"""
+    request = client.build_request("GET", src, timeout=TIMEOUT)
+    response = await client.send(request, stream=True)
+    try:
+        response.raise_for_status()
+        length = response.headers.get("Content-Length")
+        if length is not None and length.isdigit() and int(length) > MAX_IMAGE_BYTES:
+            raise PublishError("公众号正文图片超过 10 MiB 上限")
+        chunks: list[bytes] = []
+        received = 0
+        async for chunk in response.aiter_bytes():
+            received += len(chunk)
+            if received > MAX_IMAGE_BYTES:
+                raise PublishError("公众号正文图片超过 10 MiB 上限")
+            chunks.append(chunk)
+        content_type = (response.headers.get("Content-Type") or "").strip().lower()
+        if content_type and not content_type.startswith("image/"):
+            raise PublishError("公众号正文图片响应不是图片类型")
+        return b"".join(chunks)
+    finally:
+        await response.aclose()
 
 
 def _check(data: dict) -> dict:
@@ -67,9 +143,10 @@ async def replace_body_images(
             continue
         try:
             if src.startswith(("http://", "https://")):
-                response = await client.get(src, timeout=TIMEOUT)
-                response.raise_for_status()
-                data = response.content
+                if _remote_source_blocked(src):
+                    failed.append(src)
+                    continue
+                data = await _download_remote_image(client, src)
             else:
                 data = storage.read_bytes(project_id, src)
         except Exception:  # noqa: BLE001 - 单图失败不阻断整体
@@ -88,6 +165,7 @@ async def replace_body_images(
             continue
         cache[digest] = result["url"]
         mapping[src] = result["url"]
+
     replaced = html
     for src, url in mapping.items():
         replaced = replaced.replace(f'src="{src}"', f'src="{url}"')

@@ -4,10 +4,48 @@ import respx
 from httpx import Response
 
 from app.publish.base import PublishError
-from app.services.wechat_media import MATERIAL_URL, replace_body_images, upload_image
+from app.services.wechat_media import (
+    MATERIAL_URL,
+    _remote_source_blocked,
+    replace_body_images,
+    upload_image,
+)
 
 PNG = b"\x89PNGfake"
 IMG_URL = "https://mmbiz.qpic.cn/mmbiz/abc.png"
+
+
+def test_remote_source_blocked_matches_private_and_reserved():
+    blocked = [
+        "http://localhost/x.png",
+        "http://LOCALHOST/x.png",
+        "http://foo.localhost/x.png",
+        "http://myhost.local/x.png",
+        "http://127.0.0.1/x.png",
+        "http://0.0.0.0/x.png",
+        "http://10.1.2.3/x.png",
+        "http://172.16.0.9/x.png",
+        "http://172.31.255.1/x.png",
+        "http://192.168.1.4/x.png",
+        "http://169.254.1.1/x.png",
+        "http://100.64.0.1/x.png",
+        "http://192.0.2.1/x.png",
+        "http://[::1]/x.png",
+        "http://[fe80::1]/x.png",
+        "http://[fc00::1]/x.png",
+        "ftp://cdn.example.com/x.png",
+        "file:///etc/passwd",
+    ]
+    for url in blocked:
+        assert _remote_source_blocked(url), url
+    allowed = [
+        "https://mmbiz.qpic.cn/mmbiz/abc.png",
+        "https://cdn.example.com/a.png",
+        "http://8.8.8.8/x.png",
+        "http://[2606:4700::6810:84e5]/x.png",
+    ]
+    for url in allowed:
+        assert not _remote_source_blocked(url), url
 
 
 @respx.mock
@@ -89,3 +127,83 @@ async def test_replace_body_images_failure_keeps_original():
         )
     assert new_html == html  # 上传失败 → 保留原 html
     assert sorted(failed) == ["images/a.png", "images/b.png"]
+
+
+@respx.mock
+async def test_replace_body_images_rejects_private_host():
+    # 内网 IP 字面量：不做任何抓取/上传，进入 failed
+    html = '<p><img src="http://127.0.0.1/x.png" alt="x"></p>'
+    fetch = respx.get("http://127.0.0.1/x.png").mock(
+        return_value=Response(200, content=PNG, headers={"Content-Type": "image/png"})
+    )
+    upload = respx.post(MATERIAL_URL).mock(
+        return_value=Response(200, json={"media_id": "M1", "url": IMG_URL})
+    )
+    async with httpx.AsyncClient() as client:
+        new_html, failed = await replace_body_images(
+            client, "T0", FakeStorage({}), "p1", html
+        )
+    assert failed == ["http://127.0.0.1/x.png"]
+    assert fetch.call_count == 0  # 从未发起抓取
+    assert upload.call_count == 0
+    assert 'src="http://127.0.0.1/x.png"' in new_html
+
+
+@respx.mock
+async def test_replace_body_images_rejects_non_image_content_type():
+    # 公网主机返回 text/html（HTML 外泄场景）：拒绝并进 failed
+    html = '<p><img src="https://cdn.example.com/page.png" alt="x"></p>'
+    respx.get("https://cdn.example.com/page.png").mock(
+        return_value=Response(
+            200, content=b"<html>exfil</html>", headers={"Content-Type": "text/html"}
+        )
+    )
+    upload = respx.post(MATERIAL_URL).mock(
+        return_value=Response(200, json={"media_id": "M1", "url": IMG_URL})
+    )
+    async with httpx.AsyncClient() as client:
+        new_html, failed = await replace_body_images(
+            client, "T0", FakeStorage({}), "p1", html
+        )
+    assert failed == ["https://cdn.example.com/page.png"]
+    assert upload.call_count == 0
+    assert 'src="https://cdn.example.com/page.png"' in new_html
+
+
+@respx.mock
+async def test_replace_body_images_rejects_oversized_download():
+    # 超过 10 MiB 上限：拒绝并进 failed
+    big = b"x" * (10 * 1024 * 1024 + 1)
+    html = '<p><img src="https://cdn.example.com/big.png" alt="x"></p>'
+    respx.get("https://cdn.example.com/big.png").mock(
+        return_value=Response(200, content=big, headers={"Content-Type": "image/png"})
+    )
+    upload = respx.post(MATERIAL_URL).mock(
+        return_value=Response(200, json={"media_id": "M1", "url": IMG_URL})
+    )
+    async with httpx.AsyncClient() as client:
+        new_html, failed = await replace_body_images(
+            client, "T0", FakeStorage({}), "p1", html
+        )
+    assert failed == ["https://cdn.example.com/big.png"]
+    assert upload.call_count == 0
+    assert 'src="https://cdn.example.com/big.png"' in new_html
+
+
+@respx.mock
+async def test_replace_body_images_accepts_missing_content_type():
+    # 部分 CDN 不回 Content-Type：视为可接受
+    html = '<p><img src="https://cdn.example.com/a.png" alt="x"></p>'
+    respx.get("https://cdn.example.com/a.png").mock(
+        return_value=Response(200, content=PNG)
+    )
+    upload = respx.post(MATERIAL_URL).mock(
+        return_value=Response(200, json={"media_id": "M1", "url": IMG_URL})
+    )
+    async with httpx.AsyncClient() as client:
+        new_html, failed = await replace_body_images(
+            client, "T0", FakeStorage({}), "p1", html
+        )
+    assert failed == []
+    assert upload.call_count == 1
+    assert IMG_URL in new_html
