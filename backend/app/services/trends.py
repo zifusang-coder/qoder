@@ -192,12 +192,16 @@ def parse_aggregator(payload: dict | list, source_name: str = "rsshub") -> list[
         raw_heat = item.get("hot")
         if raw_heat is None:
             raw_heat = item.get("heat")
+        url = str(item.get("url") or "")[:500]
+        if not url.startswith(("http://", "https://")):
+            # 聚合源为不可信第三方数据，仅保留 http(s) 链接，防 javascript:/data: 注入
+            url = ""
         records.append(
             TrendRecord(
                 platform=platform,
                 external_id=f"agg:{source_name}:{raw_id}"[:128],
                 title=title[:300],
-                url=str(item.get("url") or "")[:500],
+                url=url,
                 heat=_heat(raw_heat),
                 rank=index,
             )

@@ -568,6 +568,23 @@ def test_parse_aggregator_uses_heat_when_hot_missing_and_title_as_id():
     assert records[0].external_id == "agg:rsshub:聚合兜底"
 
 
+def test_parse_aggregator_drops_non_http_urls():
+    # 聚合源为不可信第三方数据：仅保留 http(s) 链接，javascript:/data: 等清空
+    records = parse_aggregator(
+        {
+            "items": [
+                {"title": "脚本注入", "url": "javascript:alert(1)"},
+                {"title": "数据注入", "url": "data:text/html,<script>alert(2)</script>"},
+                {"title": "无前缀", "url": "example.com/a"},
+                {"title": "正常链接", "url": "https://agg/ok"},
+                {"title": "HTTP 也放行", "url": "http://agg/plain"},
+            ]
+        }
+    )
+
+    assert [r.url for r in records] == ["", "", "", "https://agg/ok", "http://agg/plain"]
+
+
 def test_parse_aggregator_skips_items_without_title():
     records = parse_aggregator({"items": [{"id": "1"}, {"title": "  "}, {"title": "ok"}]})
 
@@ -577,7 +594,7 @@ def test_parse_aggregator_skips_items_without_title():
 def test_parse_aggregator_truncates_overlong_fields():
     source_name = "s" * 60
     records = parse_aggregator(
-        {"items": [{"id": "i" * 200, "title": "t" * 400, "url": "u" * 600}]},
+        {"items": [{"id": "i" * 200, "title": "t" * 400, "url": "https://" + "u" * 600}]},
         source_name,
     )
 
