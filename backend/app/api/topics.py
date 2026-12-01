@@ -1,5 +1,6 @@
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
@@ -11,7 +12,7 @@ from app.db import get_session
 from app.errors import AppError
 from app.models.profile import Profile
 from app.models.project import Project
-from app.models.topic import TopicIdea, TrendItem, TrendWatch
+from app.models.topic import TopicIdea, TrendItem, TrendSourceHealth, TrendWatch
 from app.models.user import User
 from app.permissions import editor_access, viewer_access
 from app.services.audit import record
@@ -20,6 +21,8 @@ trends_router = APIRouter(prefix="/trends", tags=["trends"])
 router = APIRouter(prefix="/topics", tags=["topics"])
 
 TOPIC_STATUSES = {"suggested", "selected", "archived"}
+# 官方三源；aggregator 聚合源在 Task 5 接入后加入此清单
+TREND_SOURCE_PLATFORMS = ("weibo", "zhihu", "toutiao")
 
 
 class WatchIn(BaseModel):
@@ -55,6 +58,18 @@ class TrendList(BaseModel):
     items: list[TrendOut]
 
 
+class TrendSourceOut(BaseModel):
+    platform: str
+    status: Literal["normal", "degraded", "failed", "unknown"]
+    consecutive_failures: int
+    last_success_at: datetime | None
+    last_error_code: str
+
+
+class TrendSourceList(BaseModel):
+    items: list[TrendSourceOut]
+
+
 class TopicIn(BaseModel):
     title: str = Field(min_length=1, max_length=300)
     angle: str = ""
@@ -84,6 +99,15 @@ class TopicList(BaseModel):
 class PromoteOut(BaseModel):
     topic_id: str
     project_id: str
+
+
+def source_status(consecutive_failures: int) -> str:
+    """由连续失败次数推导来源健康状态：0→normal、1-2→degraded、≥3→failed。"""
+    if consecutive_failures <= 0:
+        return "normal"
+    if consecutive_failures < 3:
+        return "degraded"
+    return "failed"
 
 
 def _parse_uuid(value: str, message: str) -> uuid.UUID:
@@ -181,6 +205,34 @@ async def list_trends(
             )
         )
     return TrendList(items=items)
+
+
+@trends_router.get("/sources", response_model=TrendSourceList)
+async def list_trend_sources(
+    user: User = Depends(viewer_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> TrendSourceList:
+    rows = (
+        await session.execute(
+            select(TrendSourceHealth).where(
+                TrendSourceHealth.platform.in_(TREND_SOURCE_PLATFORMS)
+            )
+        )
+    ).scalars().all()
+    health = {row.platform: row for row in rows}
+    items = []
+    for platform in TREND_SOURCE_PLATFORMS:
+        row = health.get(platform)
+        items.append(
+            TrendSourceOut(
+                platform=platform,
+                status=source_status(row.consecutive_failures) if row else "unknown",
+                consecutive_failures=row.consecutive_failures if row else 0,
+                last_success_at=row.last_success_at if row else None,
+                last_error_code=row.last_error_code if row else "",
+            )
+        )
+    return TrendSourceList(items=items)
 
 
 @trends_router.get("/watches", response_model=WatchList)

@@ -1,12 +1,19 @@
+import uuid
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from app.db import get_session
+from app.deps import get_current_user
+from app.main import app
 from app.models.audit import AuditLog
 from app.models.profile import Profile
-from app.models.topic import TopicIdea, TrendItem, TrendWatch
+from app.models.topic import TopicIdea, TrendItem, TrendSourceHealth, TrendWatch
+from app.models.user import User
 
 OTHER_TENANT = "00000000-0000-0000-0000-000000000002"
 
@@ -230,3 +237,118 @@ async def test_promote_truncates_long_title(auth_client, auth_headers):
     )
     assert project.status_code == 200, project.text
     assert len(project.json()["title"]) == 200
+
+
+@asynccontextmanager
+async def _role_client(db_session, role: str):
+    fake = User(
+        id=uuid.uuid4(),
+        tenant_id="00000000-0000-0000-0000-000000000001",
+        email=f"{role}-trends@local",
+        password_hash="x",
+        display_name=role,
+        role=role,
+        is_active=True,
+        must_change_password=False,
+        is_platform_admin=False,
+        token_version=0,
+    )
+    app.dependency_overrides[get_current_user] = lambda: fake
+    app.dependency_overrides[get_session] = lambda: db_session
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            yield client
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+        app.dependency_overrides.pop(get_session, None)
+
+
+@pytest.mark.parametrize(
+    ("failures", "expected"),
+    [
+        (0, "normal"),
+        (1, "degraded"),
+        (2, "degraded"),
+        (3, "failed"),
+        (7, "failed"),
+    ],
+)
+def test_source_status_maps_failure_counts(failures, expected):
+    from app.api.topics import source_status
+
+    assert source_status(failures) == expected
+
+
+async def test_trends_sources_reports_health_by_failures(
+    auth_client, auth_headers, db_session
+):
+    success_at = datetime(2026, 11, 30, 8, 0, tzinfo=UTC)
+    db_session.add(
+        TrendSourceHealth(
+            platform="weibo",
+            consecutive_failures=0,
+            last_status="ok",
+            last_error_code="",
+            last_success_at=success_at,
+        )
+    )
+    db_session.add(
+        TrendSourceHealth(
+            platform="zhihu",
+            consecutive_failures=2,
+            last_status="failed",
+            last_error_code="HTTPStatusError:403",
+            last_success_at=success_at,
+        )
+    )
+    db_session.add(
+        TrendSourceHealth(
+            platform="toutiao",
+            consecutive_failures=3,
+            last_status="failed",
+            last_error_code="ConnectError",
+        )
+    )
+    await db_session.commit()
+
+    response = await auth_client.get("/api/trends/sources", headers=auth_headers)
+    assert response.status_code == 200, response.text
+    items = {row["platform"]: row for row in response.json()["items"]}
+    assert set(items) == {"weibo", "zhihu", "toutiao"}
+
+    assert items["weibo"]["status"] == "normal"
+    assert items["weibo"]["consecutive_failures"] == 0
+    assert datetime.fromisoformat(items["weibo"]["last_success_at"]) == success_at
+    assert items["weibo"]["last_error_code"] == ""
+
+    assert items["zhihu"]["status"] == "degraded"
+    assert items["zhihu"]["consecutive_failures"] == 2
+    assert items["zhihu"]["last_error_code"] == "HTTPStatusError:403"
+
+    assert items["toutiao"]["status"] == "failed"
+    assert items["toutiao"]["consecutive_failures"] == 3
+    assert items["toutiao"]["last_error_code"] == "ConnectError"
+    assert items["toutiao"]["last_success_at"] is None
+
+
+async def test_trends_sources_unknown_without_health_rows(
+    auth_client, auth_headers
+):
+    response = await auth_client.get("/api/trends/sources", headers=auth_headers)
+    assert response.status_code == 200, response.text
+    items = {row["platform"]: row for row in response.json()["items"]}
+    assert set(items) == {"weibo", "zhihu", "toutiao"}
+    for row in items.values():
+        assert row["status"] == "unknown"
+        assert row["consecutive_failures"] == 0
+        assert row["last_success_at"] is None
+        assert row["last_error_code"] == ""
+
+
+async def test_trends_sources_viewer_can_read(db_session):
+    async with _role_client(db_session, "viewer") as client:
+        response = await client.get("/api/trends/sources")
+    assert response.status_code == 200, response.text
+    assert len(response.json()["items"]) == 3
