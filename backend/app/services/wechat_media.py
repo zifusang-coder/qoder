@@ -1,0 +1,94 @@
+"""公众号永久素材上传与正文图片回链替换。"""
+
+import hashlib
+import re
+
+import httpx
+
+from app.publish.base import PublishError
+
+MATERIAL_URL = "https://api.weixin.qq.com/cgi-bin/material/add_material"
+TIMEOUT = 30.0
+_IMG_SRC_RE = re.compile(r'<img\s+src="([^"]+)"')
+
+
+def _check(data: dict) -> dict:
+    errcode = data.get("errcode")
+    if errcode:
+        raise PublishError(f"公众号素材上传失败：{errcode} {str(data.get('errmsg', ''))[:100]}")
+    media_id = data.get("media_id")
+    url = data.get("url")
+    if not isinstance(media_id, str) or not media_id or not isinstance(url, str) or not url:
+        raise PublishError("公众号素材上传失败：缺少 media_id 或 url")
+    return {"media_id": media_id, "url": url}
+
+
+async def upload_image(
+    client: httpx.AsyncClient,
+    token: str,
+    *,
+    filename: str,
+    data: bytes,
+    mime: str = "image/png",
+) -> dict:
+    files = {"media": (filename, data, mime)}
+    try:
+        response = await client.post(
+            MATERIAL_URL,
+            params={"access_token": token, "type": "image"},
+            files=files,
+            timeout=TIMEOUT,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except httpx.HTTPError as exc:
+        raise PublishError(f"公众号素材上传失败（{type(exc).__name__}）") from None
+    except ValueError:
+        raise PublishError("公众号素材上传响应格式异常") from None
+    if not isinstance(payload, dict):
+        raise PublishError("公众号素材上传响应格式异常")
+    return _check(payload)
+
+
+async def replace_body_images(
+    client: httpx.AsyncClient,
+    token: str,
+    storage,
+    project_id: str,
+    html: str,
+) -> tuple[str, list[str]]:
+    """把正文 img src 换成公众号图床 URL；失败保留原图并列入未替换。"""
+    sources = _IMG_SRC_RE.findall(html)
+    failed: list[str] = []
+    cache: dict[str, str] = {}  # sha256 -> wechat url
+    mapping: dict[str, str] = {}  # 原 src -> 新 url
+    for src in dict.fromkeys(sources):  # 去重保序
+        if src.startswith(("data:", "#")):
+            continue
+        try:
+            if src.startswith(("http://", "https://")):
+                response = await client.get(src, timeout=TIMEOUT)
+                response.raise_for_status()
+                data = response.content
+            else:
+                data = storage.read_bytes(project_id, src)
+        except Exception:  # noqa: BLE001 - 单图失败不阻断整体
+            failed.append(src)
+            continue
+        digest = hashlib.sha256(data).hexdigest()
+        if digest in cache:
+            mapping[src] = cache[digest]
+            continue
+        try:
+            result = await upload_image(
+                client, token, filename=f"{digest[:16]}.png", data=data
+            )
+        except PublishError:
+            failed.append(src)
+            continue
+        cache[digest] = result["url"]
+        mapping[src] = result["url"]
+    replaced = html
+    for src, url in mapping.items():
+        replaced = replaced.replace(f'src="{src}"', f'src="{url}"')
+    return replaced, failed
