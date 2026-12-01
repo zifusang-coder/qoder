@@ -207,7 +207,7 @@ async def test_idempotent_create_returns_original_task(client, db_session):
 
 
 async def test_list_syncs_aggregates_from_job_states(client, db_session):
-    content, detail = await _create(client, db_session)
+    _content, detail = await _create(client, db_session)
     job_ids = await _target_job_ids(db_session, detail["id"])
     await _drive(db_session, job_ids["douyin"], ("submit", "pass", "approve"))
 
@@ -224,7 +224,7 @@ async def test_list_syncs_aggregates_from_job_states(client, db_session):
 
 
 async def test_detail_progress_matrix_stages(client, db_session):
-    content, detail = await _create(client, db_session)
+    _content, detail = await _create(client, db_session)
     job_ids = await _target_job_ids(db_session, detail["id"])
     await _drive(db_session, job_ids["douyin"], TO_PUBLISHED[:-1])
     await _drive(
@@ -427,7 +427,7 @@ async def test_invalid_mode_rejected(client, db_session):
 
 
 async def test_audit_rows_written(client, db_session):
-    content, detail = await _create(client, db_session)
+    _content, detail = await _create(client, db_session)
     await client.post(f"/api/distributions/{detail['id']}/cancel")
 
     actions = await _audit_actions(
