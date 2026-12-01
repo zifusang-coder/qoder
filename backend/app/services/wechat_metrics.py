@@ -198,6 +198,8 @@ async def refresh_account_metrics(
     每日快照以 getarticlesummary 为准；getarticletotal 是累计口径，
     只并入未匹配行的 metrics["totals"]，不进快照（避免双写重复计数）。
     """
+    # worker 跨会话传入游离实例：先并入当前会话，meta 变更才能落库
+    account = await session.merge(account)
     result = {"denied": False, "fetched": 0, "matched": 0, "unmatched": 0}
     meta = account.meta if isinstance(account.meta, dict) else {}
     if meta.get("metrics_capability") == "unavailable":

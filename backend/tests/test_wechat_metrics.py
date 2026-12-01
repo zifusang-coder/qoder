@@ -357,6 +357,32 @@ async def test_refresh_denied_marks_capability(db_session):
     assert account.meta["metrics_capability"] == "unavailable"
 
 
+@respx.mock
+async def test_refresh_denied_marks_capability_across_sessions(db_session):
+    # 复现 worker 路径：账号在会话 A 提交后关闭，跨会话传入的是游离实例
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    from app.models.publish import PlatformAccount
+
+    account = _account(db_session)
+    await db_session.commit()
+    respx.post(TOKEN_URL).mock(
+        return_value=Response(200, json={"access_token": "T0"})
+    )
+    respx.get(SUMMARY_URL).mock(
+        return_value=Response(200, json={"errcode": 48001, "errmsg": "api unauthorized"})
+    )
+    factory = async_sessionmaker(db_session.bind)
+    async with factory() as other:
+        result = await refresh_account_metrics(
+            other, account, now=datetime(2026, 11, 26, tzinfo=UTC), days=1
+        )
+    assert result["denied"] is True
+    async with factory() as fresh:
+        row = await fresh.get(PlatformAccount, account.id)
+        assert row.meta["metrics_capability"] == "unavailable"
+
+
 async def test_refresh_skips_disabled_account(db_session):
     account = _account(db_session, meta={"metrics_capability": "unavailable"})
     await db_session.commit()
