@@ -385,10 +385,17 @@ exported / published: 终态
 - 重试语义:发布失败后人工 `retry` 回到 `approved`,原 `scheduled_at` 保留,下一轮扫描会再次执行;超时重试可能重复建草稿,需先在平台确认。
 - 后续扩展:定时触发时补做 precheck、图片/视频规则、发布结果自动回填。
 
+#### 4.4.8 一键公众号草稿与排版主题(批次 2 已落地)
+
+- 排版主题:新表 `wechat_themes`(见 5.1)保存租户自定义主题,`tokens` 白名单 8 键 `fontSize/lineHeight/color/headingColor/blockquoteBg/codeBg/imageRadius/sectionPadding`,值须为 px/em/% 尺寸或十六进制/rgba 颜色,含 `expression(`、`javascript:`、`url(`、`;` 的值 422 拒绝——token 会直接渲染进公众号 HTML,不可携带脚本或外链。接口 `GET/POST /wechat-themes`、`PATCH/DELETE /wechat-themes/{id}`:读 viewer 及以上、写 editor 及以上,租户内名称唯一(409 `theme_exists`),创建/更新/删除写 `wechat.theme.*` 审计。前端发布页主题下拉为 6 套内置主题 + 自定义主题,切换后排版预览即时变化。
+- 一键草稿:`POST /publish/jobs/{id}/wechat-draft`(editor 及以上,仅公众号任务,请求体可选 `theme_id`)依次执行:按主题 tokens 渲染 HTML → 正文 `<img src>` 逐个上传公众号永久素材并替换为图床回链 URL(相同图片按 sha256 去重;单图失败保留原图,不阻断整体)→ 封面:优先把版本 `meta.cover` 上传为封面素材,否则回退账号 `meta.thumb_media_id`,两者皆缺返回 409 → `draft/add` 创建草稿并把 `media_id` 回写 `publish_jobs.external_id`;审计 `publish.wechat.draft`(detail 记主题来源 builtin/自定义)。
+- 边界:该接口只建草稿不群发,与 4.4.5 一致;账号停用或凭据缺失返回 409,平台侧失败 502。
+
 ### 4.5 归因与画像回写
 
 - **数据采集**:
-  - 一期已落地:手动 CSV 导入(见 4.5.1);公众号官方数据统计接口(阅读、分享、涨粉)的每日定时拉取尚未实现。
+  - 一期已落地:手动 CSV 导入(见 4.5.1)。
+  - 批次 2 已落地:公众号官方数据统计接口(阅读、点赞、分享、收藏)的每日定时拉取与未匹配文章人工指派(见 4.5.3)。
   - 其它平台:一期手动录入/CSV 导入(字段映射模板),二期探索官方开放数据或授权采集。
 - **指标快照**:`analytics_snapshots` 按 `内容 × 平台 × 日期` 唯一,六项指标(阅读/点赞/评论/转发/收藏/涨粉)使用 bigint,保留原始 `raw` jsonb 以便指标扩展。
 - **复盘报告**:`postmortem` 技能基于最新快照 + 画像生成结论(有效结构、失败原因、下步建议),结果随内容归档(Task 1.18 已落地,见 4.5.2)。
@@ -414,6 +421,15 @@ exported / published: 终态
 - 归档:报告、`postmortem_at`、`postmortem_run_id` 合并写入 `content.meta`;项目无画像时仍生成报告但不回写。
 - 错误语义:`ManifestError` → 404;输入 schema → 422 `skill_inputs_invalid`;沙箱脚本 → 500 `skill_script_failed`;输出异常 → 502 `skill_output_invalid`(固定文案,细节仅进 `skill_runs.error`)。
 - 边界:无批量复盘与定时复盘;`publish_time` 暂用快照采集日期;生成记忆权重与手工记忆量纲尚未统一。
+
+#### 4.5.3 公众号数据回收(批次 2 已落地)
+
+- 定时:worker cron `metrics-refresh` 每天 UTC 22:10(即北京时间次日 06:10)执行,对启用租户中 `active` 的公众号账号各拉取近 7 天数据;跨租户扫描为系统行为,逐账号独立会话,单账号失败只记日志不影响其他账号。
+- 字段映射 `WECHAT_METRIC_MAP`:`int_page_read_user→views`、`like_user→likes`、`share_user→shares`、`add_to_fav_user→saves`;公众号接口无 `comments/followers_delta` 口径。
+- 匹配:文章标题去空白后在租户内精确匹配 `contents.title`,唯一命中落快照(`raw` 记 `source: wechat_api` 与 `msgid`);未命中或歧义命中聚合写入 `analytics_unmatched_articles`(按日合并 `metrics["daily"]`;`getarticletotal` 为累计口径,只并入未匹配行的 `metrics["totals"]`,不写快照,避免双写重复计数)。
+- 合并 upsert:快照按(租户 × 内容 × 平台 × 日期)冲突时只覆盖 `views/likes/shares/saves` 与 `raw`,已存在行的 `comments/followers_delta` 保留原值(新行写 0),不复用 CSV 导入的全字段 upsert(后者会清零这两个口径)。
+- 人工指派:`GET /analytics/unmatched` 列出未解决项,`POST /analytics/unmatched/{id}/assign` 把 `metrics["daily"]` 逐日回写为快照并置 `resolved_*`,列表项随即消失;跨租户的未匹配行/内容一律按不存在处理(404)。
+- 停用与重测:回收遇接口权限被拒(errcode 48001 / 61023)即置 `meta.metrics_capability = unavailable` 并在后续回收跳过该账号,通知中心持续显示「公众号数据回收已停用」;`POST /accounts/{id}/metrics-test`(admin)用昨日 `getarticlesummary` 探测,权限拒绝改写为 `unavailable`,其他失败返回 502 且不改写能力,成功写回 `available`。
 
 ### 4.6 内容日历与排期
 
@@ -466,6 +482,8 @@ exported / published: 终态
 | `publish_receipts` | id, publish_job_id, platform_post_id, url, published_at, raw(jsonb) | 发布回执 |
 | `analytics_snapshots` | id, tenant_id, content_id, platform, captured_at, views/likes/comments/shares/saves/followers_delta(bigint), raw(jsonb) | 指标快照,内容×平台×日期唯一 |
 | `analytics_import_profiles` | id, tenant_id, name, platform, mappings(jsonb), is_default | CSV 列 → 指标字段映射;唯一 `(tenant_id, platform, name)`;部分唯一 `(tenant_id, platform) WHERE is_default` 保证每平台仅一个默认模板 |
+| `analytics_unmatched_articles` | id, tenant_id, platform, title, published_at, metrics(jsonb), account_id?, resolved_content_id?, resolved_at?, resolved_by | 数据回收未匹配文章(批次 2);唯一 `(tenant_id, platform, title, published_at)`;`metrics` 按日聚合 daily 与累计 totals,指派后逐日回写快照 |
+| `wechat_themes` | id, tenant_id, name, tokens(jsonb), is_active | 公众号排版主题(批次 2);唯一 `(tenant_id, name)`;`tokens` 8 键白名单校验,见 4.4.8 |
 | `skills` | id, skill_id, name, layer, version, manifest(jsonb), enabled | 技能注册表 |
 | `skill_runs` | id, skill_id, skill_version, content_id?, input(jsonb), output(jsonb), prompt_tokens, completion_tokens, cost, status, error, started_at, finished_at | 审计与成本 |
 | `conversations` / `messages` | id, tenant_id, profile_id, title / id, conversation_id, role, content, tool_calls(jsonb) | 对话 |
@@ -501,9 +519,10 @@ exported / published: 终态
 | 技能 | `GET /skills` `POST /skills/{id}/run` `POST /skills/{id}/run/stream`(SSE) `GET /skill-runs` | 执行与审计 |
 | 工作流 | `POST/DELETE /workflow-runs/{id}/archive` `GET /workflows/{id}/runs?include_archived=` | 归档仅限终态运行,发起人或 admin/owner 可操作,活跃运行 409;列表默认隐藏已归档运行 |
 | 对话 | `POST /conversations` `GET /conversations/{id}/messages` `POST /chat/stream`(SSE) | 受控 Agent 入口 |
-| 发布 | `POST /publish/jobs` `GET /publish/jobs` `GET /publish/jobs/{id}` `PATCH /publish/jobs/{id}/schedule` `POST /publish/jobs/{id}/actions` `POST /publish/jobs/{id}/precheck`(Task 1.13 已落地) `POST /publish/jobs/{id}/execute`(Task 1.14 已落地,仅公众号) `POST /publish/jobs/{id}/export`(Task 1.15 已落地,手动导出四平台) | 状态机驱动;precheck 报告写入任务 `checks`;用户动作仅 `approve` / `reject` / `cancel` / `retry`,`submit` 由 precheck 内部调用;执行前先落 `publishing`;到期任务由 arq worker 每分钟扫描执行(Task 1.16 已落地) |
-| 账号 | `GET/POST /accounts` `PATCH/DELETE /accounts/{id}` | 公众号 AppID/Secret 绑定;凭据加密落库、响应仅掩码;DELETE 为软停用 |
-| 归因 | `POST /analytics/import` `GET /analytics/overview`(Task 1.17 已落地) `POST /analytics/contents/{id}/postmortem`(Task 1.18 已落地) `GET/POST /analytics/import-profiles` `PATCH/DELETE /analytics/import-profiles/{id}` `POST /analytics/import/preview` `POST /analytics/import?profile_id=&dry_run=`(批次 1) | CSV 导入 + 项目概览 + 复盘与画像记忆回写;导入模板、映射预览与试运行 |
+| 发布 | `POST /publish/jobs` `GET /publish/jobs` `GET /publish/jobs/{id}` `PATCH /publish/jobs/{id}/schedule` `POST /publish/jobs/{id}/actions` `POST /publish/jobs/{id}/precheck`(Task 1.13 已落地) `POST /publish/jobs/{id}/execute`(Task 1.14 已落地,仅公众号) `POST /publish/jobs/{id}/export`(Task 1.15 已落地,手动导出四平台) `POST /publish/jobs/{id}/wechat-draft`(批次 2,一键公众号草稿,见 4.4.8) | 状态机驱动;precheck 报告写入任务 `checks`;用户动作仅 `approve` / `reject` / `cancel` / `retry`,`submit` 由 precheck 内部调用;执行前先落 `publishing`;到期任务由 arq worker 每分钟扫描执行(Task 1.16 已落地) |
+| 账号 | `GET/POST /accounts` `PATCH/DELETE /accounts/{id}` `POST /accounts/{id}/metrics-test`(批次 2,数据接口探测) | 公众号 AppID/Secret 绑定;凭据加密落库、响应仅掩码;DELETE 为软停用 |
+| 主题 | `GET/POST /wechat-themes` `PATCH/DELETE /wechat-themes/{id}`(批次 2) | 公众号排版主题;tokens 白名单校验(见 4.4.8);读 viewer 及以上,写 editor 及以上 |
+| 归因 | `POST /analytics/import` `GET /analytics/overview`(Task 1.17 已落地) `POST /analytics/contents/{id}/postmortem`(Task 1.18 已落地) `GET/POST /analytics/import-profiles` `PATCH/DELETE /analytics/import-profiles/{id}` `POST /analytics/import/preview` `POST /analytics/import?profile_id=&dry_run=`(批次 1) `GET /analytics/unmatched` `POST /analytics/unmatched/{id}/assign`(批次 2,见 4.5.3) | CSV 导入 + 项目概览 + 复盘与画像记忆回写;导入模板、映射预览与试运行;公众号数据回收的未匹配文章列表与人工指派 |
 | 日历 | `GET/POST /calendar` `PATCH/DELETE /calendar/{id}` | |
 | 媒体 | `POST /projects/{id}/media/{skill_id}`(202 入队) `GET /projects/{id}/media/jobs/{job_id}` `POST /projects/{id}/media/jobs/{job_id}/retry` `GET /projects/{id}/media` `GET /projects/{id}/files/preview` | 生成走 arq worker;`media_jobs` 记录状态与错误;失败可重试;预览按 MIME 白名单 |
 | 设置 | `GET/PUT /settings/llm-providers` `POST /settings/llm-providers/{id}/test` `GET /settings/models` | 密钥掩码返回 |

@@ -76,6 +76,18 @@ content_id,platform,captured_at,views,likes,comments,shares,saves,followers_delt
 
 `GET /api/calendar?start=<ISO>&end=<ISO>` 聚合指定时间范围内有定时时间或发布时间、且未取消的发布任务；`start`/`end` 必须带时区，范围最长 90 天。前端 `/calendar` 提供周一开始的月视图，已发布、待审核/已通过、失败任务分色显示。
 
+### 2.1 公众号数据回收
+
+worker 的 arq cron `metrics-refresh` 每天 UTC 22:10（即北京时间次日 06:10）执行：对启用租户中 `active` 的公众号账号各拉取近 7 天数据；逐账号独立会话，单账号失败只记日志，不影响其他账号。回收依赖 worker（`make worker`），未启动 worker 时不会拉取。
+
+- **拉取与匹配**：先以 `stable_token` 换取 access_token，再按日调用数据统计 `getarticlesummary`；字段映射 `WECHAT_METRIC_MAP`：`int_page_read_user→views`、`like_user→likes`、`share_user→shares`、`add_to_fav_user→saves`。文章标题去空白后在租户内精确匹配内容，唯一命中写入 `analytics_snapshots`（`raw` 记 `source: wechat_api` 与 `msgid`）；未命中或命中多个则记入 `analytics_unmatched_articles`。`getarticletotal` 是累计口径，只并入未匹配行的 `metrics["totals"]`，不写快照，避免双写重复计数。
+- **合并 upsert**：快照按（租户 × 内容 × 平台 × 日期）冲突时只覆盖 `views/likes/shares/saves` 与 `raw`，已存在行的 `comments/followers_delta` 保留原值（公众号接口不提供这两项口径；手动 CSV 导入的全字段 upsert 会覆盖它们，两套语义刻意分开）；新插入行这两项写 0。
+- **未匹配人工指派**：「分析」页「未匹配文章」列表（`GET /api/analytics/unmatched`，仅返回未解决项）把文章指派到某内容（`POST /api/analytics/unmatched/{id}/assign`，editor 及以上），服务把 `metrics["daily"]` 逐日回写为快照并标记 `resolved_*`，列表项随即消失、overview 数字随之更新；通知中心同步展示 `metrics_unmatched` 条目。审计 `analytics.metrics.assign`。
+- **停用语义（48001/61023）**：回收中遇到接口权限被拒（errcode 48001 / 61023）即把账号 `meta.metrics_capability` 置 `unavailable`，后续回收跳过该账号；通知中心持续显示 failure 条目「公众号数据回收已停用」——这是持续项而非一次性提醒，不会自动恢复，需在账号页重测。
+- **重测数据接口**：`POST /api/accounts/{id}/metrics-test`（admin 及以上，仅公众号，无凭据/无权限时返回 502 或 409 属预期）用昨日 `getarticlesummary` 探测：权限拒绝 → 能力改写为 `unavailable`（返回 200、`ok=false`）；其他失败 → 502 `metrics_test_failed` 且不改写能力；成功 → 写回 `available`，账号次日恢复回收。审计 `account.metrics_test`。
+- **主题 token 白名单**：`GET/POST /api/wechat-themes`、`PATCH/DELETE /api/wechat-themes/{id}`（读 viewer 及以上，写 editor 及以上，租户内名称唯一，重名 409 `theme_exists`）。`tokens` 仅允许 8 个键：`fontSize/lineHeight/color/headingColor/blockquoteBg/codeBg/imageRadius/sectionPadding`；值必须符合白名单格式（px/em/% 尺寸、十六进制或 rgba 颜色），包含 `expression(`、`javascript:`、`url(`、`;` 一律 422 `invalid_theme_tokens` 拒绝——这些值会直接渲染进公众号 HTML，不可携带脚本或外链。
+- **一键草稿**：`POST /api/publish/jobs/{id}/wechat-draft`（editor 及以上，仅公众号任务，请求体可选 `theme_id`，审计 `publish.wechat.draft`）依次执行：按主题 tokens 渲染 HTML → 正文 `<img src>` 逐个上传公众号永久素材并替换为回链 URL（相同图片按 sha256 去重；单图失败保留原图，不阻断整体）→ 封面：版本 `meta.cover` 有图则上传为封面素材，否则回退账号 `meta.thumb_media_id`，两者皆缺返回 409 → `draft/add` 创建草稿，`media_id` 回写 `publish_jobs.external_id`。
+
 ## 3. 对象存储
 
 默认 `STORAGE_BACKEND=local`，产物写入 `OUTPUTS_DIR`。切换到 S3 兼容存储（AWS S3 / MinIO / 腾讯云 COS 的 S3 网关）时：
