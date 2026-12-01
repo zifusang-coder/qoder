@@ -8,6 +8,11 @@ import {
   slotLabel,
   type AnalyticsInsights,
 } from "../analytics";
+import {
+  assignDisabled,
+  unmatchedMetricsSummary,
+  type UnmatchedMetrics,
+} from "../analyticsUnmatched";
 import { useAuth } from "../auth-context";
 import { api } from "../client";
 import EmptyState, { InlineError } from "../components/EmptyState";
@@ -24,6 +29,7 @@ import {
   errorText,
   platformLabel,
   type AnalyticsOverview,
+  type Content,
   type ImportResult,
   type PostmortemResult,
   type ProjectList,
@@ -37,6 +43,24 @@ type PostmortemFeedback = {
   kind: "ok" | "error";
   text: string;
 };
+type AssignFeedback = {
+  unmatchedId: string;
+  kind: "ok" | "error";
+  text: string;
+};
+
+// 与后端 UnmatchedOut 对齐：metrics.daily 是逐日快照，指派前逐日求和展示。
+interface UnmatchedItem {
+  id: string;
+  platform: string;
+  title: string;
+  published_at: string;
+  metrics: UnmatchedMetrics;
+  account_id: string | null;
+  resolved_at: string | null;
+  resolved_content_id: string | null;
+  created_at: string | null;
+}
 
 export default function Analytics() {
   const qc = useQueryClient();
@@ -53,6 +77,12 @@ export default function Analytics() {
   const [draftName, setDraftName] = useState("");
   const [draftMappings, setDraftMappings] = useState<Record<string, string>>(
     {},
+  );
+  const [assignOpen, setAssignOpen] = useState("");
+  const [assignProjectId, setAssignProjectId] = useState("");
+  const [assignContentId, setAssignContentId] = useState("");
+  const [assignFeedback, setAssignFeedback] = useState<AssignFeedback | null>(
+    null,
   );
 
   const projects = useQuery({
@@ -83,6 +113,18 @@ export default function Analytics() {
         `/analytics/insights?project_id=${encodeURIComponent(effectiveProjectId)}`,
       ),
     enabled: Boolean(effectiveProjectId),
+  });
+
+  const unmatched = useQuery({
+    queryKey: ["analytics", "unmatched"],
+    queryFn: () => api<UnmatchedItem[]>("/analytics/unmatched"),
+  });
+
+  // 指派表单：项目选定后加载该项目内容列表，供内容下拉选择。
+  const assignContents = useQuery({
+    queryKey: ["contents", assignProjectId],
+    queryFn: () => api<Content[]>(`/projects/${assignProjectId}/contents`),
+    enabled: Boolean(assignOpen) && Boolean(assignProjectId),
   });
 
   const importCsv = useMutation({
@@ -184,6 +226,37 @@ export default function Analytics() {
     onError: (err, contentId) =>
       setPostmortemFeedback({
         contentId,
+        kind: "error",
+        text: errorText(err),
+      }),
+  });
+
+  const assign = useMutation({
+    mutationFn: ({
+      item,
+      contentId,
+    }: {
+      item: UnmatchedItem;
+      contentId: string;
+    }) =>
+      api<UnmatchedItem>(`/analytics/unmatched/${item.id}/assign`, {
+        method: "POST",
+        body: JSON.stringify({ content_id: contentId }),
+      }),
+    onSuccess: (_result, variables) => {
+      // ["analytics"] 前缀同时刷新 unmatched、overview 与 insights。
+      qc.invalidateQueries({ queryKey: ["analytics"] });
+      setAssignOpen("");
+      setAssignContentId("");
+      setAssignFeedback({
+        unmatchedId: variables.item.id,
+        kind: "ok",
+        text: "已指派，历史数据已回写到该内容",
+      });
+    },
+    onError: (err, variables) =>
+      setAssignFeedback({
+        unmatchedId: variables.item.id,
         kind: "error",
         text: errorText(err),
       }),
@@ -811,6 +884,176 @@ export default function Analytics() {
           </section>
         </>
       )}
+
+      <section className="card card-pad space-y-3">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="font-semibold">公众号数据未匹配</h2>
+          <span className="text-xs text-ink-500">
+            指派后历史数据会回写到对应内容
+          </span>
+        </div>
+        {unmatched.isLoading && (
+          <p className="text-sm text-ink-500">加载中…</p>
+        )}
+        {unmatched.isError && (
+          <InlineError>{errorText(unmatched.error)}</InlineError>
+        )}
+        {unmatched.isSuccess && unmatched.data.length === 0 && (
+          <p className="text-sm text-ink-500">没有未匹配的公众号文章</p>
+        )}
+        {unmatched.data && unmatched.data.length > 0 && (
+          <div className="overflow-x-auto">
+            <table className="table1 w-full min-w-[760px] text-left">
+              <thead className="border-b border-line-strong">
+                <tr>
+                  <th className="px-4 py-3 font-medium">标题</th>
+                  <th className="px-4 py-3 font-medium">发布日期</th>
+                  <th className="px-4 py-3 font-medium">阅读</th>
+                  <th className="px-4 py-3 font-medium">点赞</th>
+                  <th className="px-4 py-3 font-medium">分享</th>
+                  <th className="px-4 py-3 font-medium">收藏</th>
+                  <th className="px-4 py-3 font-medium">指派</th>
+                </tr>
+              </thead>
+              <tbody>
+                {unmatched.data.map((item) => {
+                  const summary = unmatchedMetricsSummary(item.metrics);
+                  const pending =
+                    assign.isPending && assign.variables?.item.id === item.id;
+                  const feedback =
+                    assignFeedback?.unmatchedId === item.id
+                      ? assignFeedback
+                      : null;
+                  return (
+                    <tr
+                      key={item.id}
+                      className="border-b border-line last:border-0"
+                    >
+                      <td className="px-4 py-3 font-medium">
+                        {item.title || "未命名文章"}
+                      </td>
+                      <td className="px-4 py-3 text-ink-700">
+                        {item.published_at}
+                      </td>
+                      <td className="px-4 py-3">
+                        {summary.views.toLocaleString("zh-CN")}
+                      </td>
+                      <td className="px-4 py-3">
+                        {summary.likes.toLocaleString("zh-CN")}
+                      </td>
+                      <td className="px-4 py-3">
+                        {summary.shares.toLocaleString("zh-CN")}
+                      </td>
+                      <td className="px-4 py-3">
+                        {summary.saves.toLocaleString("zh-CN")}
+                      </td>
+                      <td className="px-4 py-3">
+                        {!canWrite ? (
+                          <span className="text-xs text-ink-500">
+                            只读成员不能指派
+                          </span>
+                        ) : assignOpen === item.id ? (
+                          <span className="flex flex-wrap items-center gap-2 text-xs">
+                            <select
+                              className="input max-w-44 text-xs text-ink-900"
+                              aria-label="选择项目"
+                              value={assignProjectId}
+                              onChange={(event) => {
+                                setAssignProjectId(event.target.value);
+                                setAssignContentId("");
+                              }}
+                            >
+                              <option value="">选择项目</option>
+                              {(projects.data?.items ?? []).map((project) => (
+                                <option key={project.id} value={project.id}>
+                                  {project.title}
+                                </option>
+                              ))}
+                            </select>
+                            <select
+                              className="input max-w-44 text-xs text-ink-900"
+                              aria-label="选择内容"
+                              value={assignContentId}
+                              disabled={
+                                !assignProjectId || assignContents.isLoading
+                              }
+                              onChange={(event) =>
+                                setAssignContentId(event.target.value)
+                              }
+                            >
+                              <option value="">选择内容</option>
+                              {(assignContents.data ?? []).map((content) => (
+                                <option key={content.id} value={content.id}>
+                                  {content.title || "未命名内容"}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              className="btn-primary text-xs"
+                              disabled={
+                                assignDisabled(assignContentId) ||
+                                assign.isPending
+                              }
+                              onClick={() =>
+                                assign.mutate({
+                                  item,
+                                  contentId: assignContentId,
+                                })
+                              }
+                            >
+                              {pending ? "指派中…" : "指派"}
+                            </button>
+                            <button
+                              type="button"
+                              className="rounded px-2 py-1 text-xs text-ink-500 hover:text-ink-900"
+                              onClick={() => {
+                                setAssignOpen("");
+                                setAssignFeedback(null);
+                              }}
+                            >
+                              返回
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="rounded border border-line px-3 py-1.5 text-xs text-ink-700 hover:border-brand-300 disabled:opacity-50"
+                            onClick={() => {
+                              setAssignOpen(item.id);
+                              setAssignProjectId(effectiveProjectId);
+                              setAssignContentId("");
+                              setAssignFeedback(null);
+                            }}
+                          >
+                            指派
+                          </button>
+                        )}
+                        {assignOpen === item.id && assignContents.isError && (
+                          <p className="mt-1 text-xs text-coral-600">
+                            内容列表加载失败，请重选项目重试
+                          </p>
+                        )}
+                        {feedback && (
+                          <p
+                            className={`mt-1 text-xs ${
+                              feedback.kind === "ok"
+                                ? "text-brand-600"
+                                : "text-coral-600"
+                            }`}
+                          >
+                            {feedback.text}
+                          </p>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
     </div>
   );
 }

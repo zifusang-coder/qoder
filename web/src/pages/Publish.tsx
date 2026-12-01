@@ -34,6 +34,7 @@ import {
   type PrecheckResult,
   type VersionList,
 } from "../types";
+import { BUILTIN_THEMES } from "../wechatThemes";
 
 type JobAction = { job: Job; action: JobActionKind; note?: string };
 
@@ -44,6 +45,17 @@ type ActionResult = {
 };
 
 type Feedback = { jobId: string; kind: "ok" | "warn" | "error"; text: string };
+
+interface CustomWechatTheme {
+  id: string;
+  name: string;
+  tokens: Record<string, string>;
+}
+
+// 一键草稿的主题选择值：builtin:* 走默认主题（theme_id=null），custom:* 传主题 ID。
+function draftThemeId(themeKey: string): string | null {
+  return themeKey.startsWith("custom:") ? themeKey.slice("custom:".length) : null;
+}
 
 function successText(result: ActionResult): string {
   switch (result.action) {
@@ -95,6 +107,7 @@ export default function Publish() {
   >({});
   const [cancelingId, setCancelingId] = useState("");
   const [confirmDeleteJob, setConfirmDeleteJob] = useState("");
+  const [draftThemes, setDraftThemes] = useState<Record<string, string>>({});
   const quickSlots = slotSuggestions(new Date()).slice(0, 6);
 
   const jobs = useQuery({
@@ -110,6 +123,14 @@ export default function Publish() {
   const accountNames = new Map(
     (accounts.data ?? []).map((account) => [account.id, account.name]),
   );
+  // 仅在有公众号任务且可编辑时才拉租户主题列表，失败时回落为空（仅少几个选项）。
+  const wechatThemes = useQuery({
+    queryKey: ["wechat-themes"],
+    queryFn: () => api<CustomWechatTheme[]>("/wechat-themes"),
+    enabled:
+      canWrite &&
+      (jobs.data?.items ?? []).some((job) => job.platform === "wechat"),
+  });
 
   const act = useMutation({
     mutationFn: async ({
@@ -218,6 +239,31 @@ export default function Publish() {
     onError: (err, variables) => {
       setFeedback({
         jobId: variables.jobId,
+        kind: "error",
+        text: errorText(err),
+      });
+    },
+  });
+
+  const createDraft = useMutation({
+    mutationFn: ({ job, themeId }: { job: Job; themeId: string | null }) =>
+      api<Job>(`/publish/jobs/${job.id}/wechat-draft`, {
+        method: "POST",
+        body: JSON.stringify({ theme_id: themeId }),
+      }),
+    onSuccess: (updated, variables) => {
+      qc.invalidateQueries({ queryKey: ["jobs"] });
+      setFeedback({
+        jobId: variables.job.id,
+        kind: "ok",
+        text: updated.external_id
+          ? `已生成公众号草稿，媒体 ID：${updated.external_id}`
+          : "已生成公众号草稿",
+      });
+    },
+    onError: (err, variables) => {
+      setFeedback({
+        jobId: variables.job.id,
         kind: "error",
         text: errorText(err),
       });
@@ -449,6 +495,60 @@ export default function Publish() {
                   >
                     {previewOpen === job.id ? "收起预览" : "预览"}
                   </button>
+                  {job.platform === "wechat" && canWrite && (
+                    <span className="flex flex-wrap items-center gap-2">
+                      <label className="flex items-center gap-1 text-xs text-ink-500">
+                        草稿主题
+                        <select
+                          className="rounded-lg border border-line bg-white px-2 py-1 text-xs text-ink-700"
+                          aria-label="草稿主题"
+                          value={draftThemes[job.id] ?? "builtin:default"}
+                          onChange={(event) =>
+                            setDraftThemes((prev) => ({
+                              ...prev,
+                              [job.id]: event.target.value,
+                            }))
+                          }
+                        >
+                          {BUILTIN_THEMES.map((theme) => (
+                            <option
+                              key={`builtin:${theme.key}`}
+                              value={`builtin:${theme.key}`}
+                            >
+                              {theme.name}
+                            </option>
+                          ))}
+                          {(wechatThemes.data ?? []).map((theme) => (
+                            <option
+                              key={`custom:${theme.id}`}
+                              value={`custom:${theme.id}`}
+                            >
+                              {theme.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <button
+                        type="button"
+                        className="rounded border border-line px-4 py-2 text-sm text-ink-700 hover:border-brand-300 hover:text-brand-700 disabled:opacity-50"
+                        disabled={createDraft.isPending}
+                        onClick={() => {
+                          setFeedback(null);
+                          createDraft.mutate({
+                            job,
+                            themeId: draftThemeId(
+                              draftThemes[job.id] ?? "builtin:default",
+                            ),
+                          });
+                        }}
+                      >
+                        {createDraft.isPending &&
+                        createDraft.variables?.job.id === job.id
+                          ? "生成草稿中…"
+                          : "生成公众号草稿"}
+                      </button>
+                    </span>
+                  )}
                   {canWrite &&
                     (confirmDeleteJob === job.id ? (
                       <span className="flex flex-wrap items-center gap-2 rounded border border-coral-100 px-3 py-1.5 text-sm text-coral-600">

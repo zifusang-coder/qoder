@@ -9,6 +9,7 @@ import {
   unseenCount,
   writeSeenAt,
   type AppNotification,
+  type NotificationFeed,
 } from "../notifications";
 
 function note(overrides: Partial<AppNotification>): AppNotification {
@@ -92,6 +93,21 @@ describe("labels and tones", () => {
     expect(severityDot("info")).toBe("bg-mint-500");
   });
 
+  it("counts metrics_unmatched kind", () => {
+    const feed: NotificationFeed = {
+      items: [
+        {
+          id: "metrics_unmatched:1", kind: "metrics_unmatched", source: "metrics",
+          severity: "info", title: "公众号数据未匹配文章", detail: "标题",
+          href: "/analytics", created_at: null,
+        },
+      ],
+      counts: { approval: 0, review: 0, failure: 0, topic: 0, metrics_unmatched: 1 },
+    };
+    expect(feed.counts.metrics_unmatched).toBe(1);
+    expect(kindLabel("metrics_unmatched")).toBe("数据回收");
+  });
+
   it("ships an empty feed with zeroed counts", () => {
     expect(EMPTY_FEED.items).toEqual([]);
     expect(EMPTY_FEED.counts).toEqual({
@@ -99,6 +115,7 @@ describe("labels and tones", () => {
       review: 0,
       failure: 0,
       topic: 0,
+      metrics_unmatched: 0,
     });
     expect(EMPTY_FEED.counts.topic).toBe(0);
   });
