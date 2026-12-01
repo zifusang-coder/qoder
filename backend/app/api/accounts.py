@@ -586,7 +586,8 @@ async def poll_bot_login(
     account_id: str,
     session_id: str,
     request: Request,
-    user: User = Depends(editor_access),  # noqa: B008
+    # confirmed 时会回写 bot_session 凭据：与直接写凭据同档，要求 admin
+    user: User = Depends(admin_access),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> BotLoginStatusOut:
     """轮询扫码登录状态：confirmed 时回写 bot_session 凭据与 browser_enabled。"""

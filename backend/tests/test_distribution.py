@@ -85,9 +85,7 @@ async def _target_payloads(db_session, tenant_id=DEFAULT_TENANT_ID, platforms=("
     payloads = []
     for platform in platforms:
         account = await _account(db_session, tenant_id, platform=platform)
-        payloads.append(
-            {"platform": platform, "account_id": account.id, "mode": "draft"}
-        )
+        payloads.append({"platform": platform, "account_id": account.id})
     return payloads
 
 

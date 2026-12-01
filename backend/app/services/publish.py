@@ -55,6 +55,10 @@ RATE_LIMITED_MESSAGE = "今日发布已达每日上限 {limit} 条，请明天�
 DEFAULT_DAILY_LIMIT = 5
 PUBLISH_DAILY_LIMIT_KEY = "publish_daily_limit"
 
+# bot 30 分钟未确认会自动取消任务；此后人工确认收到 404/409 表示
+# bot 侧任务已不存在或已终态，后端必须收敛为取消而不是永远卡在 awaiting_confirm
+BOT_TERMINAL_CONFIRM_CODES = frozenset({"task_not_found", "invalid_task_state"})
+
 
 async def get_publish_daily_limit(session: AsyncSession, tenant_id: str) -> int:
     """每日发布上限读取：租户级 SystemSetting，缺省/非法/非正值回落 5。"""
@@ -612,7 +616,26 @@ async def confirm_job(
     if job.status != "published" or job.bot_state != "awaiting_confirm":
         raise AppError("job_not_awaiting_confirm", "任务不在等待人工确认状态", 409)
 
-    payload = await bot_confirm(job.external_id)
+    try:
+        payload = await bot_confirm(job.external_id)
+    except AppError as exc:
+        if exc.code not in BOT_TERMINAL_CONFIRM_CODES:
+            # 无关 bot 失败（浏览器异常/网络不可达等）仍按原样透传，不吞掉
+            raise
+        # bot 已自动取消（或已终态）：任务收敛为取消，bot_state 同步终态；
+        # apply_action 未传入 bot_screenshot 等字段，既有值原样留存供人工核查
+        return await apply_action(
+            session,
+            job_id,
+            "cancel",
+            tenant_id=tenant_id,
+            actor=actor,
+            note=f"bot 任务已不存在或已终态（{exc.code}），发布任务收敛为取消",
+            fields={
+                "bot_state": "cancelled",
+                "error": "bot 任务已自动取消或已终态，发布任务已收敛为取消",
+            },
+        )
     state = str(payload.get("state") or "")
 
     if state == "failed":

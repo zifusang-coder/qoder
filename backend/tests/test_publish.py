@@ -254,6 +254,8 @@ def test_export_failure_cannot_reach_approved():
         "approved",
         "export_failed",
         "publish_failed",
+        # bot 侧任务已自动取消/终态时，published 需要能收敛为 cancelled
+        "published",
     ],
 )
 def test_cancel_allowed(current):

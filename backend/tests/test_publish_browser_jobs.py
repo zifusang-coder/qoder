@@ -551,6 +551,92 @@ async def test_non_browser_platform_regression_unaffected(client, db_session, bo
 
 
 @respx.mock
+async def test_confirm_bot_task_not_found_converges_to_cancelled(
+    client, db_session, bot_env
+):
+    # bot 30 分钟未确认自动取消后，后端 confirm 撞 404 task_not_found：
+    # 任务必须收敛为 cancelled 而不是永远卡在 published/awaiting_confirm
+    job_id = await _awaiting_confirm_job(client, db_session, bot_env)
+    respx.post(f"{CONFIRM_URL}/task-42/confirm").mock(
+        return_value=httpx.Response(
+            404,
+            json={"code": "task_not_found", "message": "发布任务 task-42 不存在"},
+        )
+    )
+
+    response = await client.post(f"/api/publish/jobs/{job_id}/confirm")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "cancelled"
+    assert body["bot_state"] == "cancelled"
+
+    job = await _job_state(db_session, job_id)
+    assert job.status == "cancelled"
+    assert job.bot_state == "cancelled"
+    # apply_action 语义保留：未传入的 bot_screenshot 原样留存供人工核查
+    assert job.bot_screenshot == "bot/task-42/screen-1.png"
+
+    audits = (
+        await db_session.execute(
+            select(AuditLog).where(AuditLog.action == "publish.bot_confirm")
+        )
+    ).scalars().all()
+    assert [audit.resource_id for audit in audits] == [job_id]
+
+
+@respx.mock
+async def test_confirm_bot_invalid_task_state_converges_to_cancelled(
+    client, db_session, bot_env
+):
+    # bot 侧任务已进入终态（cancelled/published/failed）时确认返回 409
+    job_id = await _awaiting_confirm_job(client, db_session, bot_env)
+    respx.post(f"{CONFIRM_URL}/task-42/confirm").mock(
+        return_value=httpx.Response(
+            409,
+            json={
+                "code": "invalid_task_state",
+                "message": "任务 task-42 状态 cancelled 不可确认",
+            },
+        )
+    )
+
+    response = await client.post(f"/api/publish/jobs/{job_id}/confirm")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "cancelled"
+    assert body["bot_state"] == "cancelled"
+
+    job = await _job_state(db_session, job_id)
+    assert job.status == "cancelled"
+    assert job.bot_screenshot == "bot/task-42/screen-1.png"
+
+
+@respx.mock
+async def test_confirm_unrelated_bot_failure_still_raises_without_converging(
+    client, db_session, bot_env
+):
+    # 无关 bot 失败（浏览器异常等）不能被吞掉为取消，仍按原样透传
+    job_id = await _awaiting_confirm_job(client, db_session, bot_env)
+    respx.post(f"{CONFIRM_URL}/task-42/confirm").mock(
+        return_value=httpx.Response(
+            500,
+            json={"code": "submit_failed", "message": "提交失败：浏览器崩溃"},
+        )
+    )
+
+    response = await client.post(f"/api/publish/jobs/{job_id}/confirm")
+
+    assert response.status_code == 500, response.text
+    assert response.json()["code"] == "submit_failed"
+
+    job = await _job_state(db_session, job_id)
+    assert job.status == "published"
+    assert job.bot_state == "awaiting_confirm"
+
+
+@respx.mock
 async def test_execute_app_error_passthrough_preserves_code(client, db_session, bot_env):
     job_id, _account_id = await _approved_browser_job(client, db_session)
     respx.post(PUBLISH_URL).mock(

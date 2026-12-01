@@ -45,7 +45,6 @@ type Notice = { kind: "ok" | "error"; text: string };
 interface TargetRow {
   platform: string;
   account_id: string;
-  mode: "draft" | "confirm";
 }
 
 function summaryText(summary: Record<string, number>): string {
@@ -66,7 +65,7 @@ export default function Distributions() {
   const [projectId, setProjectId] = useState(preselectedProject);
   const [contentId, setContentId] = useState(preselectedContent);
   const [targets, setTargets] = useState<TargetRow[]>([
-    { platform: "wechat", account_id: "", mode: "draft" },
+    { platform: "wechat", account_id: "" },
   ]);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [offset, setOffset] = useState(0);
@@ -191,10 +190,7 @@ export default function Distributions() {
   }
 
   function addTarget() {
-    setTargets((prev) => [
-      ...prev,
-      { platform: "wechat", account_id: "", mode: "draft" },
-    ]);
+    setTargets((prev) => [...prev, { platform: "wechat", account_id: "" }]);
   }
 
   function removeTarget(index: number) {
@@ -217,7 +213,6 @@ export default function Distributions() {
       targets: targets.map((row) => ({
         platform: row.platform,
         account_id: row.account_id,
-        mode: row.mode,
       })),
     });
   }
@@ -337,19 +332,6 @@ export default function Distributions() {
                         {account.name}
                       </option>
                     ))}
-                  </select>
-                  <select
-                    className="input w-28 text-sm text-ink-900"
-                    aria-label="模式"
-                    value={row.mode}
-                    onChange={(e) =>
-                      updateTarget(index, {
-                        mode: e.target.value as "draft" | "confirm",
-                      })
-                    }
-                  >
-                    <option value="draft">存草稿</option>
-                    <option value="confirm">确认发布</option>
                   </select>
                   <button
                     type="button"

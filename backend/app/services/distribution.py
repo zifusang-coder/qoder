@@ -65,7 +65,6 @@ JOB_TARGET_STATUS: dict[str, str] = {
 CANCELLABLE_TARGET_STATUSES = {TARGET_DRAFT, TARGET_PRECHECK_FAILED}
 CANCELLABLE_JOB_STATUSES = {"draft", "precheck_failed"}
 FAILED_TARGET_STATUSES = {TARGET_FAILED, TARGET_PRECHECK_FAILED}
-ALLOWED_MODES = {"draft", "confirm"}
 
 
 class DistributionNotFound(LookupError):
@@ -110,13 +109,10 @@ def _normalize_targets(targets) -> list[dict]:
             raise AppError("invalid_targets", "分发目标格式不正确", 422)
         platform = item.get("platform")
         account_id = item.get("account_id")
-        mode = item.get("mode", "draft")
         if not isinstance(platform, str) or not platform:
             raise AppError("invalid_targets", "分发目标必须包含 platform", 422)
         if account_id is None:
             raise AppError("invalid_targets", "分发目标必须包含 account_id", 422)
-        if not isinstance(mode, str) or mode not in ALLOWED_MODES:
-            raise AppError("invalid_mode", "mode 仅支持 draft 或 confirm", 422)
         if isinstance(account_id, str):
             try:
                 account_id = uuid.UUID(account_id)
@@ -128,7 +124,7 @@ def _normalize_targets(targets) -> list[dict]:
         if key in seen:
             raise AppError("duplicate_targets", "分发目标重复", 422)
         seen.add(key)
-        normalized.append({"platform": platform, "account_id": account_id, "mode": mode})
+        normalized.append({"platform": platform, "account_id": account_id})
     return normalized
 
 

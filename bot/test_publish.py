@@ -481,3 +481,64 @@ async def test_fill_waits_for_inflight_confirm_on_same_account(publish_env):
     await confirming
     assert second.state == "awaiting_confirm"
     assert [f["title"] for f in backend.filled] == ["T1", "T2"]
+
+
+# ---------- task_id 形状加固（路径穿越防护） ----------
+
+
+async def test_screenshot_relpath_accepts_valid_ids():
+    from bot.tasks import screenshot_relpath
+
+    assert screenshot_relpath("abc-123") == "bot/abc-123/screen-1.png"
+    assert screenshot_relpath("f" * 32) == f"bot/{'f' * 32}/screen-1.png"
+
+
+@pytest.mark.parametrize(
+    "task_id",
+    [
+        "../escape",
+        "a/b",
+        "a\\b",
+        "..",
+        "task id with space",
+        "task;id",
+        "a" * 65,
+        "",
+    ],
+)
+async def test_screenshot_relpath_rejects_invalid_ids(task_id):
+    from bot.tasks import screenshot_relpath
+
+    with pytest.raises(BotHTTPError) as excinfo:
+        screenshot_relpath(task_id)
+    assert excinfo.value.status_code == 400
+    assert excinfo.value.code == "invalid_task_id"
+
+
+async def test_publish_with_path_traversal_task_id_is_400(publish_env):
+    async with _client() as c:
+        resp = await c.post(
+            "/publish", headers=AUTH, json=_publish_payload() | {"task_id": "../evil"}
+        )
+    assert resp.status_code == 400
+    assert resp.json()["code"] == "invalid_task_id"
+    # 非法 task_id 不进入注册表
+    assert "../evil" not in TASKS
+
+
+async def test_publish_with_overlong_task_id_is_400(publish_env):
+    async with _client() as c:
+        resp = await c.post(
+            "/publish", headers=AUTH, json=_publish_payload() | {"task_id": "a" * 65}
+        )
+    assert resp.status_code == 400
+    assert resp.json()["code"] == "invalid_task_id"
+
+
+async def test_publish_with_dashed_alphanumeric_task_id_accepted(publish_env):
+    async with _client() as c:
+        resp = await c.post(
+            "/publish", headers=AUTH, json=_publish_payload() | {"task_id": "task-42"}
+        )
+    assert resp.status_code == 200
+    assert resp.json()["task_id"] == "task-42"

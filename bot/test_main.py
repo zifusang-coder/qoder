@@ -64,3 +64,20 @@ async def test_login_route_with_correct_token_without_body_is_422(monkeypatch):
     async with _client() as c:
         resp = await c.post(LOGIN_URL, headers={"Authorization": "Bearer sekret"})
     assert resp.status_code == 422
+
+
+async def test_require_token_constant_time_compare(monkeypatch):
+    # require_token 用 secrets.compare_digest：同令牌放行、不同令牌 401
+    from fastapi.security import HTTPAuthorizationCredentials
+
+    from bot.auth import BotHTTPError, require_token
+
+    monkeypatch.setenv("BOT_TOKEN", "sekret")
+    get_settings.cache_clear()
+    require_token(HTTPAuthorizationCredentials(scheme="Bearer", credentials="sekret"))
+    with pytest.raises(BotHTTPError) as excinfo:
+        require_token(
+            HTTPAuthorizationCredentials(scheme="Bearer", credentials="nope")
+        )
+    assert excinfo.value.status_code == 401
+    assert excinfo.value.code == "bot_unauthorized"

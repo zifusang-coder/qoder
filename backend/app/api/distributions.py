@@ -53,7 +53,6 @@ class TargetIn(BaseModel):
 
     platform: str
     account_id: uuid.UUID
-    mode: str = "draft"
 
 
 class DistributionCreateIn(BaseModel):

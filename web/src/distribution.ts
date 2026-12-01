@@ -171,7 +171,6 @@ export function detailNeedsPoll(detail: DistributionDetail): boolean {
 export interface DistributionTargetIn {
   platform: string;
   account_id: string;
-  mode: "draft" | "confirm";
 }
 
 const TASK_STATUS_LABELS: Record<string, string> = {

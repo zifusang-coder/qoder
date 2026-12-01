@@ -407,7 +407,9 @@ async def test_targets_outside_range_rejected(client, db_session):
     assert unknown_content.status_code == 404
 
 
-async def test_invalid_mode_rejected(client, db_session):
+async def test_mode_field_is_rejected_as_extra_field(client, db_session):
+    # mode 是从未落库/生效的死表面：模型不再声明该字段，
+    # 携带 mode 的目标按普通额外字段处理直接 422（extra=forbid）
     content = await _content(db_session)
     account = await _account(db_session)
     resp = await client.post(
@@ -415,12 +417,12 @@ async def test_invalid_mode_rejected(client, db_session):
         json={
             "content_id": str(content.id),
             "targets": [
-                {"platform": "douyin", "account_id": str(account.id), "mode": "auto"}
+                {"platform": "douyin", "account_id": str(account.id), "mode": "draft"}
             ],
         },
     )
     assert resp.status_code == 422
-    assert resp.json()["code"] == "invalid_mode"
+    assert resp.json()["code"] == "validation_error"
 
 
 # ---------- 审计 ----------

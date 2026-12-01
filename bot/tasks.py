@@ -13,6 +13,7 @@
 
 import asyncio
 import random
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -35,9 +36,25 @@ TERMINAL_STATES = ("published", "failed", "cancelled")
 
 SELECTOR_KEYS = ("title_input", "body_input", "media_input", "submit_button")
 
+# task_id 会拼进截图目录路径：只允许字母/数字/连字符且 ≤64 字符（uuid4 hex 等），
+# 杜绝 ".." / "/" 等客户端输入造成目录穿越
+TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+
+
+def _validate_task_id(task_id: str) -> None:
+    """task_id 形状校验：不合规直接 400 invalid_task_id，绝不进入路径拼接。"""
+    if not isinstance(task_id, str) or not TASK_ID_PATTERN.fullmatch(task_id):
+        raise BotHTTPError(
+            400, "invalid_task_id", "task_id 仅允许字母、数字与连字符且不超过 64 字符"
+        )
+
 
 def screenshot_relpath(task_id: str) -> str:
-    """截图相对 outputs 根的路径字符串：API 的 screenshot 字段即此值。"""
+    """截图相对 outputs 根的路径字符串：API 的 screenshot 字段即此值。
+
+    task_id 先经形状校验：非法值（含路径穿越片段）在此处即被拒绝。
+    """
+    _validate_task_id(task_id)
     return f"bot/{task_id}/screen-1.png"
 
 
@@ -146,6 +163,7 @@ async def start_publish(
             f"暂不支持 mode={mode}：确认提交请使用 POST /publish/{{task_id}}/confirm",
         )
     resolved_id = task_id or uuid.uuid4().hex
+    _validate_task_id(resolved_id)
     if resolved_id in TASKS:
         raise BotHTTPError(409, "task_exists", f"发布任务 {resolved_id} 已存在")
     _validate_media_paths(content)

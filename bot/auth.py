@@ -1,5 +1,6 @@
 """Bearer 令牌鉴权：BOT_TOKEN 未配置时非 /health 接口 503，令牌不符 401。"""
 
+import secrets
 from typing import Annotated
 
 from fastapi import Depends
@@ -33,5 +34,8 @@ def require_token(
         raise BotHTTPError(503, "bot_disabled", "publisher-bot 未配置 BOT_TOKEN，服务未启用")
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise BotHTTPError(401, "bot_unauthorized", "缺少 Bearer 令牌")
-    if credentials.credentials != settings.bot_token:
+    # 常量时间比较，避免按字节比较泄露令牌前缀
+    if not secrets.compare_digest(
+        credentials.credentials.encode("utf-8"), settings.bot_token.encode("utf-8")
+    ):
         raise BotHTTPError(401, "bot_unauthorized", "令牌无效")
