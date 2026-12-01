@@ -143,6 +143,7 @@ async def test_notifications_aggregate_attention_items(client, db_session):
         "failure": 2,
         "topic": 0,
         "metrics_unmatched": 0,
+        "trend_source": 0,
     }
     by_id = {item["id"]: item for item in items}
 
@@ -187,6 +188,7 @@ async def test_notifications_ignore_other_tenants(client, db_session, tenant_fac
         "failure": 0,
         "topic": 0,
         "metrics_unmatched": 0,
+        "trend_source": 0,
     }
 
 
@@ -328,3 +330,77 @@ async def test_notifications_include_unmatched_and_disabled(db_session):
         for item in feed["items"]
     )
     assert feed["counts"]["metrics_unmatched"] >= 1
+
+
+async def test_trend_source_failure_notification(db_session):
+    from app.models.topic import TrendSourceHealth
+    from app.services.notifications import collect_notifications
+
+    db_session.add(
+        TrendSourceHealth(platform="weibo", consecutive_failures=3, last_status="fail")
+    )
+    await db_session.commit()
+    feed = await collect_notifications(db_session, DEFAULT_TENANT_ID)
+    items = [item for item in feed["items"] if item["kind"] == "trend_source"]
+    assert len(items) == 1
+    item = items[0]
+    assert item["severity"] == "error"
+    assert item["title"] == "热榜来源持续失败"
+    assert item["detail"] == "微博 · 连续失败 3 次"
+    assert item["href"] == "/topics"
+    assert item["id"] == "trend_source:weibo"
+    assert feed["counts"]["trend_source"] == 1
+
+
+async def test_trend_source_below_failure_threshold_no_item(db_session):
+    from app.models.topic import TrendSourceHealth
+    from app.services.notifications import collect_notifications
+
+    db_session.add(
+        TrendSourceHealth(platform="zhihu", consecutive_failures=2, last_status="fail")
+    )
+    await db_session.commit()
+    feed = await collect_notifications(db_session, DEFAULT_TENANT_ID)
+    assert feed["counts"]["trend_source"] == 0
+    assert all(item["kind"] != "trend_source" for item in feed["items"])
+
+
+async def test_trend_source_recovered_notification(db_session):
+    from app.models.topic import TrendSourceHealth
+    from app.services.notifications import collect_notifications
+
+    db_session.add(
+        TrendSourceHealth(
+            platform="toutiao",
+            consecutive_failures=0,
+            last_status="ok",
+            recovered_at=datetime.now(UTC) - timedelta(hours=1),
+        )
+    )
+    await db_session.commit()
+    feed = await collect_notifications(db_session, DEFAULT_TENANT_ID)
+    items = [item for item in feed["items"] if item["kind"] == "trend_source"]
+    assert len(items) == 1
+    item = items[0]
+    assert item["severity"] == "info"
+    assert item["title"] == "热榜来源已恢复"
+    assert item["detail"] == "头条 · 已恢复抓取"
+    assert item["id"] == "trend_source:toutiao:recovered"
+
+
+async def test_trend_source_stale_recovery_no_item(db_session):
+    from app.models.topic import TrendSourceHealth
+    from app.services.notifications import collect_notifications
+
+    db_session.add(
+        TrendSourceHealth(
+            platform="aggregator",
+            consecutive_failures=0,
+            last_status="ok",
+            recovered_at=datetime.now(UTC) - timedelta(hours=25),
+        )
+    )
+    await db_session.commit()
+    feed = await collect_notifications(db_session, DEFAULT_TENANT_ID)
+    assert feed["counts"]["trend_source"] == 0
+    assert all(item["kind"] != "trend_source" for item in feed["items"])

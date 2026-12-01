@@ -108,6 +108,21 @@ describe("labels and tones", () => {
     expect(kindLabel("metrics_unmatched")).toBe("数据回收");
   });
 
+  it("counts trend_source kind", () => {
+    const feed: NotificationFeed = {
+      items: [
+        {
+          id: "trend_source:weibo", kind: "trend_source", source: "topic",
+          severity: "error", title: "热榜来源持续失败", detail: "微博 · 连续失败 3 次",
+          href: "/topics", created_at: null,
+        },
+      ],
+      counts: { approval: 0, review: 0, failure: 0, topic: 0, metrics_unmatched: 0, trend_source: 1 },
+    };
+    expect(feed.counts.trend_source).toBe(1);
+    expect(kindLabel("trend_source")).toBe("热榜");
+  });
+
   it("ships an empty feed with zeroed counts", () => {
     expect(EMPTY_FEED.items).toEqual([]);
     expect(EMPTY_FEED.counts).toEqual({
@@ -116,8 +131,9 @@ describe("labels and tones", () => {
       failure: 0,
       topic: 0,
       metrics_unmatched: 0,
+      trend_source: 0,
     });
-    expect(EMPTY_FEED.counts.topic).toBe(0);
+    expect(EMPTY_FEED.counts.trend_source).toBe(0);
   });
 });
 

@@ -15,7 +15,7 @@ from app.models.analytics import AnalyticsUnmatchedArticle
 from app.models.media import MediaJob
 from app.models.project import Content
 from app.models.publish import PlatformAccount, PublishJob
-from app.models.topic import TopicIdea
+from app.models.topic import TopicIdea, TrendSourceHealth
 from app.models.workflow import WorkflowApproval, WorkflowRun
 
 FAILURE_WINDOW = timedelta(days=7)
@@ -25,8 +25,18 @@ ITEM_LIMIT = 30
 # 完整的选题列表在 /topics 页面。
 TOPIC_FEED_LIMIT = 3
 DETAIL_CHARS = 80
+# 热榜来源健康是全租户共享的观测数据，连续失败达到阈值即升级为 error 项；
+# 恢复通知只保留 24 小时，之后视为常态不再打扰。
+TREND_FAILURE_THRESHOLD = 3
+TREND_RECOVERY_WINDOW = timedelta(hours=24)
+PLATFORM_LABELS = {
+    "weibo": "微博",
+    "zhihu": "知乎",
+    "toutiao": "头条",
+    "aggregator": "聚合源",
+}
 
-KINDS = ("approval", "review", "failure", "topic", "metrics_unmatched")
+KINDS = ("approval", "review", "failure", "topic", "metrics_unmatched", "trend_source")
 
 
 def _excerpt(text: str, limit: int = DETAIL_CHARS) -> str:
@@ -388,6 +398,50 @@ async def _metrics_disabled_items(session: AsyncSession, tenant_id: str) -> list
     ]
 
 
+async def _trend_source_items(session: AsyncSession) -> list[dict]:
+    """热榜来源健康通知：全租户共享表，不做租户过滤。
+
+    连续失败达到阈值升级为 error 项；恢复通知在 24 小时窗口内
+    提示为 info 项。恢复时失败计数已清零，两种状态互斥。
+    """
+    rows = (
+        await session.execute(select(TrendSourceHealth).limit(ITEM_LIMIT))
+    ).scalars().all()
+    items: list[dict] = []
+    for row in rows:
+        label = PLATFORM_LABELS.get(row.platform, row.platform)
+        if row.consecutive_failures >= TREND_FAILURE_THRESHOLD:
+            items.append(
+                _item(
+                    kind="trend_source",
+                    source="topic",
+                    severity="error",
+                    title="热榜来源持续失败",
+                    detail=f"{label} · 连续失败 {row.consecutive_failures} 次",
+                    href="/topics",
+                    ref=row.platform,
+                    at=row.updated_at,
+                )
+            )
+        elif (
+            row.recovered_at is not None
+            and row.recovered_at >= datetime.now(UTC) - TREND_RECOVERY_WINDOW
+        ):
+            items.append(
+                _item(
+                    kind="trend_source",
+                    source="topic",
+                    severity="info",
+                    title="热榜来源已恢复",
+                    detail=f"{label} · 已恢复抓取",
+                    href="/topics",
+                    ref=f"{row.platform}:recovered",
+                    at=row.recovered_at,
+                )
+            )
+    return items
+
+
 async def collect_notifications(
     session: AsyncSession, tenant_id: str
 ) -> dict[str, Any]:
@@ -399,6 +453,7 @@ async def collect_notifications(
     items.extend(await _topic_items(session, tenant_id))
     items.extend(await _unmatched_metrics_items(session, tenant_id))
     items.extend(await _metrics_disabled_items(session, tenant_id))
+    items.extend(await _trend_source_items(session))
     items.sort(key=_sort_key, reverse=True)
     items = items[:ITEM_LIMIT]
     counts = {kind: 0 for kind in KINDS}
