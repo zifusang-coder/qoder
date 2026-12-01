@@ -1,12 +1,17 @@
-"""公众号 datacube 数据回收：抓取、字段映射与按字段合并 upsert。"""
+"""公众号 datacube 数据回收：抓取、字段映射、按字段合并 upsert 与回收编排。"""
+
+from datetime import datetime, timedelta
 
 import httpx
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.errors import AppError
-from app.models.analytics import AnalyticsSnapshot
+from app.models.analytics import AnalyticsSnapshot, AnalyticsUnmatchedArticle
+from app.models.project import Content
+from app.publish.credentials import load_credential
 
 TOKEN_URL = "https://api.weixin.qq.com/cgi-bin/stable_token"
 SUMMARY_URL = "https://api.weixin.qq.com/datacube/getarticlesummary"
@@ -147,3 +152,140 @@ async def upsert_wechat_metrics(
     await session.execute(statement)
     await session.commit()
     return len(values)
+
+
+def _denied(exc: WechatMetricsError) -> bool:
+    return exc.errcode in METRIC_DENIED_CODES
+
+
+def _to_int(value) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _mark_unavailable(session: AsyncSession, account) -> None:
+    meta = account.meta if isinstance(account.meta, dict) else {}
+    meta["metrics_capability"] = "unavailable"
+    account.meta = dict(meta)
+
+
+async def _match_content(session: AsyncSession, tenant_id: str, title: str):
+    hits = (
+        await session.execute(
+            select(Content.id).where(
+                Content.tenant_id == tenant_id,
+                func.trim(Content.title) == title,
+            )
+        )
+    ).scalars().all()
+    return hits[0] if len(hits) == 1 else None
+
+
+async def refresh_account_metrics(
+    session: AsyncSession,
+    account,
+    *,
+    now: datetime,
+    days: int = 7,
+) -> dict:
+    """按日回收公众号文章数据：唯一标题命中落快照，未匹配落库，权限拒绝则停用能力。
+
+    每日快照以 getarticlesummary 为准；getarticletotal 是累计口径，
+    只并入未匹配行的 metrics["totals"]，不进快照（避免双写重复计数）。
+    """
+    result = {"denied": False, "fetched": 0, "matched": 0, "unmatched": 0}
+    meta = account.meta if isinstance(account.meta, dict) else {}
+    if meta.get("metrics_capability") == "unavailable":
+        return result
+
+    creds = load_credential(account, ("app_id", "app_secret"), label="公众号")
+    snapshot_rows: list[dict] = []
+    unmatched: dict[str, dict] = {}  # title -> 行数据（聚合每日数据与累计口径）
+    async with httpx.AsyncClient() as client:
+        token = await stable_access_token(client, creds)
+        for offset in range(1, days + 1):
+            day = (now - timedelta(days=offset)).date()
+            iso = day.isoformat()
+            try:
+                rows = await fetch_article_summary(client, token, iso, iso)
+            except WechatMetricsError as exc:
+                if _denied(exc):
+                    _mark_unavailable(session, account)
+                    result["denied"] = True
+                    await session.commit()
+                    return result
+                raise
+            for row in rows:
+                result["fetched"] += 1
+                title = str(row.get("title") or "").strip()
+                if not title:
+                    continue
+                target = await _match_content(session, account.tenant_id, title)
+                metrics = {
+                    WECHAT_METRIC_MAP[key]: _to_int(row.get(key))
+                    for key in WECHAT_METRIC_MAP
+                }
+                if target is not None:
+                    snapshot_rows.append(
+                        {
+                            "content_id": target,
+                            "captured_at": day,
+                            **metrics,
+                            "raw": {
+                                "source": "wechat_api",
+                                "msgid": row.get("msgid", ""),
+                            },
+                        }
+                    )
+                    result["matched"] += 1
+                else:
+                    bucket = unmatched.setdefault(
+                        title,
+                        {
+                            "platform": "wechat",
+                            "title": title,
+                            "published_at": day,
+                            "metrics": {"daily": {}, "totals": {}},
+                            "account_id": account.id,
+                        },
+                    )
+                    bucket["metrics"]["daily"][iso] = metrics
+        yesterday = (now - timedelta(days=1)).date().isoformat()
+        try:
+            totals = await fetch_article_total(client, token, yesterday, yesterday)
+        except WechatMetricsError as exc:
+            if _denied(exc):
+                _mark_unavailable(session, account)
+                result["denied"] = True
+                await session.commit()
+                return result
+            totals = []
+        for row in totals:
+            title = str(row.get("title") or "").strip()
+            if title in unmatched:
+                unmatched[title]["metrics"]["totals"] = {
+                    key: _to_int(row.get(key)) for key in WECHAT_METRIC_MAP
+                }
+
+    await upsert_wechat_metrics(session, account.tenant_id, snapshot_rows)
+    for row in unmatched.values():
+        existing = (
+            await session.execute(
+                select(AnalyticsUnmatchedArticle).where(
+                    AnalyticsUnmatchedArticle.tenant_id == account.tenant_id,
+                    AnalyticsUnmatchedArticle.platform == "wechat",
+                    AnalyticsUnmatchedArticle.title == row["title"],
+                    AnalyticsUnmatchedArticle.published_at == row["published_at"],
+                )
+            )
+        ).scalar_one_or_none()
+        if existing is None:
+            session.add(AnalyticsUnmatchedArticle(tenant_id=account.tenant_id, **row))
+        else:
+            existing.metrics = row["metrics"]
+            existing.account_id = account.id
+    result["unmatched"] = len(unmatched)
+    await session.commit()
+    return result
