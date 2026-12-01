@@ -3,7 +3,8 @@
 from fastapi import APIRouter, Depends
 
 from bot.auth import require_token
-from bot.routes import sessions
+from bot.routes import publish, sessions
 
 router = APIRouter(dependencies=[Depends(require_token)])
 router.include_router(sessions.router)
+router.include_router(publish.router)

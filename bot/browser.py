@@ -47,6 +47,27 @@ class BrowserBackend:
     async def storage_state(self, context: Any) -> dict:
         return await context.storage_state()
 
+    async def fill_publish_form(self, page: Any, content: dict, selectors: dict) -> None:
+        if content.get("title"):
+            await page.locator(selectors["title_input"]).fill(content["title"])
+        body = content.get("body_html") or content.get("body_text") or ""
+        if body:
+            await page.locator(selectors["body_input"]).fill(body)
+        for media_path in content.get("media", []):
+            await page.locator(selectors["media_input"]).set_input_files(media_path)
+
+    async def submit_publish(self, page: Any, selectors: dict) -> None:
+        await page.locator(selectors["submit_button"]).click()
+
+    async def scrape_publish_result(self, page: Any) -> dict:
+        # 选择器验收阶段校准：暂以提交后落点 URL 尾段充当外部 ID
+        url = page.url
+        external_id = url.rstrip("/").rsplit("/", 1)[-1]
+        return {"external_id": external_id or "unknown", "url": url}
+
+    async def capture_screen_png(self, page: Any, path: Path) -> None:
+        await page.screenshot(path=str(path))
+
     async def close(self, context: Any) -> None:
         await context.close()
 
