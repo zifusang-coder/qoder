@@ -10,6 +10,7 @@ from httpx import ASGITransport, AsyncClient
 
 from bot import browser
 from bot import tasks as task_service
+from bot.auth import BotHTTPError
 from bot.main import app
 from bot.settings import get_settings
 from bot.tasks import TASK_TTL_SECONDS, TASKS
@@ -41,9 +42,11 @@ class FakeBackend:
         self.filled: list[dict] = []
         self.submitted: list[str] = []
         self.submit_gate: asyncio.Event | None = None
+        self.launch_gate: asyncio.Event | None = None
         self.fail_on_new_page = False
         self.fail_on_fill = False
         self.fail_on_submit = False
+        self.fail_on_launch = False
         self.scrape_result = {
             "external_id": "ext-123",
             "url": "https://creator.example.com/post/ext-123",
@@ -51,6 +54,10 @@ class FakeBackend:
         self.close_calls = 0
 
     async def launch_chromium(self, storage_state: dict | None = None) -> FakeContext:
+        if self.fail_on_launch:
+            raise RuntimeError("fake launch boom")
+        if self.launch_gate is not None and not self.launch_gate.is_set():
+            await self.launch_gate.wait()
         context = FakeContext(storage_state)
         self.contexts.append(context)
         return context
@@ -360,3 +367,117 @@ async def test_unknown_task_is_404_on_confirm_and_get():
     for resp in (confirm, get):
         assert resp.status_code == 404
         assert resp.json()["code"] == "task_not_found"
+
+
+async def test_confirm_cancelled_mid_delay_converges_failed_and_releases_context(publish_env):
+    """确认协程在随机延迟中被取消：任务收敛 failed、上下文释放、后续 GET 可见。"""
+    backend = publish_env
+    task = await _start()
+    entered = asyncio.Event()
+
+    async def hanging_delay(seconds: float) -> None:
+        entered.set()
+        await asyncio.Future()  # 永不完成：模拟 30–120s 延迟期间被取消
+
+    task_service.set_delay_fn(hanging_delay)
+    confirm = asyncio.create_task(task_service.confirm_task(task.task_id))
+    await entered.wait()
+    confirm.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await confirm
+    stored = TASKS[task.task_id]
+    assert stored.state == "failed"
+    assert "confirm_interrupted" in stored.error
+    assert stored.content is None
+    assert backend.contexts[0].closed
+    assert backend.close_calls == 1
+    async with _client() as c:
+        get = await c.get(f"/publish/{task.task_id}", headers=AUTH)
+    assert get.json()["state"] == "failed"
+    assert "confirm_interrupted" in get.json()["error"]
+
+
+async def test_confirm_cancelled_while_waiting_account_lock_converges_failed(publish_env):
+    """确认协程在等待账号锁时被取消：同样收敛 failed 并释放自己的上下文。"""
+    backend = publish_env
+    backend.submit_gate = asyncio.Event()
+    first = await _start(title="T1")
+    second = await _start(title="T2")
+    confirming_a = asyncio.create_task(task_service.confirm_task(first.task_id))
+    for _ in range(8):
+        await asyncio.sleep(0)
+    confirming_b = asyncio.create_task(task_service.confirm_task(second.task_id))
+    for _ in range(8):
+        await asyncio.sleep(0)
+    confirming_b.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await confirming_b
+    stored = TASKS[second.task_id]
+    assert stored.state == "failed"
+    assert "confirm_interrupted" in stored.error
+    assert backend.contexts[1].closed  # B 自己的上下文已释放，A 的仍在提交中
+    backend.submit_gate.set()
+    await confirming_a
+    assert TASKS[first.task_id].state == "published"
+
+
+async def test_concurrent_same_task_id_single_registration_no_leak(publish_env):
+    """并发同 task_id：查重与注册原子，恰一个成功、一个 409，无上下文泄漏。"""
+    backend = publish_env
+    backend.launch_gate = asyncio.Event()
+    starts = [
+        asyncio.create_task(
+            task_service.start_publish("xiaohongshu", "acc-1", "draft", _content(), "race-id")
+        )
+        for _ in range(2)
+    ]
+    for _ in range(8):
+        await asyncio.sleep(0)
+    backend.launch_gate.set()
+    results = await asyncio.gather(*starts, return_exceptions=True)
+    ok = [r for r in results if isinstance(r, task_service.BotTask)]
+    conflicts = [r for r in results if isinstance(r, BotHTTPError)]
+    assert len(ok) == 1
+    assert len(conflicts) == 1
+    assert conflicts[0].status_code == 409
+    assert conflicts[0].code == "task_exists"
+    assert len(backend.contexts) == 1  # 只有胜者启动了上下文
+    assert TASKS["race-id"].state == "awaiting_confirm"
+
+
+async def test_launch_failure_returns_error_envelope_and_failed_task(publish_env):
+    backend = publish_env
+    backend.fail_on_launch = True
+    async with _client() as c:
+        resp = await c.post("/publish", headers=AUTH, json=_publish_payload())
+    assert resp.status_code == 500
+    body = resp.json()
+    assert body["code"] == "browser_launch_failed"
+    assert "fake launch boom" in body["message"]
+    task = next(iter(TASKS.values()))
+    assert task.state == "failed"
+    assert task.content is None
+    assert backend.close_calls == 0  # 启动失败无上下文可释放
+
+
+async def test_fill_waits_for_inflight_confirm_on_same_account(publish_env):
+    """同账号串行覆盖填表阶段：A 提交占锁期间，B 的填写必须等待。"""
+    backend = publish_env
+    backend.submit_gate = asyncio.Event()
+    first = await _start(title="T1")
+    confirming = asyncio.create_task(task_service.confirm_task(first.task_id))
+    for _ in range(8):
+        await asyncio.sleep(0)
+    assert backend.submitted == []  # A 的提交停在闸门上，占着账号锁
+    filling = asyncio.create_task(
+        task_service.start_publish("xiaohongshu", "acc-1", "draft", _content("T2"))
+    )
+    for _ in range(8):
+        await asyncio.sleep(0)
+    assert len(backend.contexts) == 1  # B 未启动第二个上下文
+    assert [f["title"] for f in backend.filled] == ["T1"]  # B 的填写未插入
+    backend.submit_gate.set()
+    second = await filling
+    await confirming
+    assert second.state == "awaiting_confirm"
+    assert [f["title"] for f in backend.filled] == ["T1", "T2"]
