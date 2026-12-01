@@ -339,6 +339,103 @@ async def test_refresh_unmatched_preserves_daily_history(db_session):
 
 
 @respx.mock
+async def test_refresh_unmatched_merges_across_published_at_drift(db_session):
+    # 已有行 published_at 早于本次出现日：按标题合并，不得每晚新开一行
+    account = _account(db_session)
+    await db_session.commit()
+    db_session.add(
+        AnalyticsUnmatchedArticle(
+            tenant_id=DEFAULT_TENANT_ID,
+            platform="wechat",
+            title="漂移文章",
+            published_at=date(2026, 11, 20),
+            metrics={
+                "daily": {
+                    "2026-11-25": {"views": 3, "likes": 0, "shares": 0, "saves": 0}
+                },
+                "totals": {},
+            },
+            account_id=account.id,
+        )
+    )
+    await db_session.commit()
+    respx.post(TOKEN_URL).mock(
+        return_value=Response(200, json={"access_token": "T0"})
+    )
+    respx.get(SUMMARY_URL).mock(
+        return_value=Response(
+            200,
+            json={
+                "list": [
+                    {
+                        "ref_date": "2026-11-26",
+                        "title": "漂移文章",
+                        "int_page_read_user": 6,
+                        "like_user": 0,
+                        "share_user": 0,
+                        "add_to_fav_user": 0,
+                    }
+                ]
+            },
+        )
+    )
+    respx.get(TOTAL_URL).mock(return_value=Response(200, json={"list": []}))
+    result = await refresh_account_metrics(
+        db_session, account, now=datetime(2026, 11, 27, tzinfo=UTC), days=1
+    )
+    assert result["unmatched"] == 1
+    rows = (
+        (await db_session.execute(select(AnalyticsUnmatchedArticle))).scalars().all()
+    )
+    assert len(rows) == 1  # 不因 published_at 漂移新开行
+    assert rows[0].published_at == date(2026, 11, 20)  # 保留原 published_at
+    assert rows[0].metrics["daily"]["2026-11-26"]["views"] == 6
+    assert rows[0].metrics["daily"]["2026-11-25"]["views"] == 3
+
+
+@respx.mock
+async def test_refresh_unmatched_published_at_uses_earliest_day(db_session):
+    # 同一轮回收到 11-26 与 11-25 两天数据（循环先新后旧）：新行取最早出现日
+    account = _account(db_session)
+    await db_session.commit()
+    respx.post(TOKEN_URL).mock(
+        return_value=Response(200, json={"access_token": "T0"})
+    )
+
+    def summary(request):
+        begin = request.url.params["begin_date"]
+        if begin not in ("2026-11-26", "2026-11-25"):
+            return Response(200, json={"list": []})
+        return Response(
+            200,
+            json={
+                "list": [
+                    {
+                        "ref_date": begin,
+                        "title": "跨日文章",
+                        "int_page_read_user": 4,
+                        "like_user": 0,
+                        "share_user": 0,
+                        "add_to_fav_user": 0,
+                    }
+                ]
+            },
+        )
+
+    respx.get(SUMMARY_URL).mock(side_effect=summary)
+    respx.get(TOTAL_URL).mock(return_value=Response(200, json={"list": []}))
+    await refresh_account_metrics(
+        db_session, account, now=datetime(2026, 11, 27, tzinfo=UTC), days=2
+    )
+    rows = (
+        (await db_session.execute(select(AnalyticsUnmatchedArticle))).scalars().all()
+    )
+    assert len(rows) == 1
+    assert rows[0].published_at == date(2026, 11, 25)  # 最早出现日，不是首迭代日
+    assert set(rows[0].metrics["daily"]) == {"2026-11-26", "2026-11-25"}
+
+
+@respx.mock
 async def test_refresh_denied_marks_capability(db_session):
     account = _account(db_session)
     await db_session.commit()

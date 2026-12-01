@@ -256,6 +256,8 @@ async def refresh_account_metrics(
                             "account_id": account.id,
                         },
                     )
+                    # 循环先新后旧：新行取标题最早出现日作为 published_at
+                    bucket["published_at"] = min(bucket["published_at"], day)
                     bucket["metrics"]["daily"][iso] = metrics
         yesterday = (now - timedelta(days=1)).date().isoformat()
         try:
@@ -276,20 +278,27 @@ async def refresh_account_metrics(
 
     await upsert_wechat_metrics(session, account.tenant_id, snapshot_rows)
     for row in unmatched.values():
+        # 只按 (tenant_id, platform, title) 查找：published_at 每晚前移漂移，
+        # 不再作为匹配键，避免每晚新开一行
         existing = (
             await session.execute(
-                select(AnalyticsUnmatchedArticle).where(
+                select(AnalyticsUnmatchedArticle)
+                .where(
                     AnalyticsUnmatchedArticle.tenant_id == account.tenant_id,
                     AnalyticsUnmatchedArticle.platform == "wechat",
                     AnalyticsUnmatchedArticle.title == row["title"],
-                    AnalyticsUnmatchedArticle.published_at == row["published_at"],
+                )
+                .order_by(
+                    AnalyticsUnmatchedArticle.published_at.asc(),
+                    AnalyticsUnmatchedArticle.id.asc(),
                 )
             )
-        ).scalar_one_or_none()
+        ).scalars().first()
         if existing is None:
             session.add(AnalyticsUnmatchedArticle(tenant_id=account.tenant_id, **row))
         else:
             # 按日合并：同日覆盖、历史日期保留（totals 是累计快照，整体覆盖）
+            # published_at 保留已有行的原值
             existing_daily = dict(existing.metrics.get("daily") or {})
             existing_daily.update(row["metrics"]["daily"])
             existing.metrics = {**row["metrics"], "daily": existing_daily}
