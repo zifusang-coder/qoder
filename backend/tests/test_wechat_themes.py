@@ -70,6 +70,23 @@ async def test_theme_tokens_reject_dangerous_values(client):
         assert resp.status_code == 422, bad
 
 
+async def test_theme_patch_empty_tokens_rejected(client):
+    # PATCH {"tokens": {}} 不能绕过校验：显式空 dict 也应 422
+    created = await client.post(
+        "/api/wechat-themes",
+        json={"name": "空 token", "tokens": {"fontSize": "16px"}},
+    )
+    assert created.status_code == 201
+    theme_id = created.json()["id"]
+    patched = await client.patch(
+        f"/api/wechat-themes/{theme_id}", json={"tokens": {}}
+    )
+    assert patched.status_code == 422
+    # 空 token 被拒后，原 token 保持不变
+    listed = await client.get("/api/wechat-themes")
+    assert listed.json()[0]["tokens"] == {"fontSize": "16px"}
+
+
 async def test_theme_cross_tenant_404(client, db_session):
     other = str(uuid.uuid4())
     db_session.add(WechatTheme(tenant_id=other, name="他人主题", tokens={}, is_active=True))

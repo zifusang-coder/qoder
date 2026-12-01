@@ -136,7 +136,8 @@ async def update_theme(
     session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> ThemeOut:
     row = await _owned_theme(session, theme_id, user.tenant_id)
-    if payload.tokens:
+    # 显式传入的空 dict 也要走校验（None 表示不更新该字段）
+    if payload.tokens is not None:
         validate_theme_tokens(payload.tokens)
     if payload.name is not None:
         row.name = payload.name.strip()
