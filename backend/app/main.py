@@ -18,6 +18,7 @@ from app.api import (
     billing,
     calendar,
     chat,
+    distributions,
     members,
     notifications,
     profiles,
@@ -109,6 +110,7 @@ app.include_router(topics.router, prefix="/api")
 app.include_router(wechat_themes.router, prefix="/api")
 app.include_router(public_api.router, prefix="/api")
 app.include_router(publish.router, prefix="/api")
+app.include_router(distributions.router, prefix="/api")
 app.include_router(skills.router, prefix="/api")
 app.include_router(chat.router, prefix="/api")
 app.include_router(members.router, prefix="/api")

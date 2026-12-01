@@ -75,6 +75,27 @@ async def get_publish_daily_limit(session: AsyncSession, tenant_id: str) -> int:
     return limit if limit >= 1 else DEFAULT_DAILY_LIMIT
 
 
+async def set_publish_daily_limit(session: AsyncSession, tenant_id: str, value: int) -> None:
+    """每日发布上限写入：租户级 SystemSetting upsert，不提交事务由调用方收尾。"""
+    setting = (
+        await session.execute(
+            select(SystemSetting).where(
+                SystemSetting.tenant_id == tenant_id,
+                SystemSetting.key == PUBLISH_DAILY_LIMIT_KEY,
+            )
+        )
+    ).scalar_one_or_none()
+    if setting is None:
+        session.add(
+            SystemSetting(
+                tenant_id=tenant_id, key=PUBLISH_DAILY_LIMIT_KEY, value=str(value)
+            )
+        )
+    else:
+        setting.value = str(value)
+    await session.flush()
+
+
 async def _count_recent_browser_publishes(
     session: AsyncSession, account: PlatformAccount
 ) -> int:

@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,12 +16,23 @@ from app.models.user import User
 from app.permissions import admin_access
 from app.security import decrypt_secret, encrypt_secret
 from app.services.audit import record
+from app.services.publish import get_publish_daily_limit, set_publish_daily_limit
 
 router = APIRouter(prefix="/settings", tags=["settings"])
 
 logger = logging.getLogger(__name__)
 
 ProviderKind = Literal["openai_compatible", "anthropic"]
+
+
+class DailyLimitIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    value: int = Field(ge=1, le=50)
+
+
+class DailyLimitOut(BaseModel):
+    value: int
 
 
 class ProviderIn(BaseModel):
@@ -84,6 +95,42 @@ def _to_out(provider: LLMProvider) -> ProviderOut:
         tiers=dict(provider.tiers or {}),
         is_default=provider.is_default,
     )
+
+
+@router.get("/publish-daily-limit", response_model=DailyLimitOut)
+async def read_publish_daily_limit(
+    user: User = Depends(admin_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> DailyLimitOut:
+    """每日发布上限读取：缺省回落 5。"""
+    return DailyLimitOut(
+        value=await get_publish_daily_limit(session, user.tenant_id)
+    )
+
+
+@router.put("/publish-daily-limit", response_model=DailyLimitOut)
+async def write_publish_daily_limit(
+    payload: DailyLimitIn,
+    request: Request,
+    user: User = Depends(admin_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> DailyLimitOut:
+    """每日发布上限写入（1–50）：SystemSetting upsert，变更时落审计。"""
+    previous = await get_publish_daily_limit(session, user.tenant_id)
+    await set_publish_daily_limit(session, user.tenant_id, payload.value)
+    if previous != payload.value:
+        await record(
+            session,
+            tenant_id=user.tenant_id,
+            action="settings.publish_daily_limit",
+            actor=user,
+            resource_type="system_setting",
+            resource_id="publish_daily_limit",
+            detail={"old": previous, "new": payload.value},
+            request=request,
+        )
+    await session.commit()
+    return DailyLimitOut(value=payload.value)
 
 
 @router.get("/providers", response_model=list[ProviderOut])
