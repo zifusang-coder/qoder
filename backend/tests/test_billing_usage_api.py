@@ -110,7 +110,7 @@ async def test_usage_preview_and_admin_only(db_session, tenant_factory):
         assert body["plan"]["code"] == "free"
         assert body["plan"]["plan_changed_at"] is not None
         rows = {row["dimension"]: row for row in body["rows"]}
-        assert len(rows) == 7
+        assert len(rows) == 8
         assert rows["llm.prompt_tokens"]["used"] == 1200
         assert rows["llm.prompt_tokens"]["limit"] == 200_000
         assert rows["llm.prompt_tokens"]["remaining"] == 200_000 - 1200

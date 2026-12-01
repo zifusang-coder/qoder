@@ -25,6 +25,7 @@ def test_registry_exposes_expected_dimensions():
         "run.workflow",
         "media.jobs",
         "media.seconds",
+        "media.images",
     )
     assert DIMENSION_MAP["llm.prompt_tokens"].billable is True
     assert DIMENSION_MAP["llm.prompt_tokens"].unit_size == 1000

@@ -89,13 +89,14 @@ async def _count(
 
 async def _media_usage(
     session: AsyncSession, tenant_id: str, start: datetime, end: datetime
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
     rows = (
         await session.execute(
             select(
                 MediaJob.status,
                 MediaJob.started_at,
                 MediaJob.finished_at,
+                MediaJob.skill_id,
             ).where(
                 MediaJob.tenant_id == tenant_id,
                 MediaJob.created_at >= start,
@@ -104,11 +105,14 @@ async def _media_usage(
         )
     ).all()
     seconds = 0
-    for status, started_at, finished_at in rows:
+    cover_images = 0
+    for status, started_at, finished_at, skill_id in rows:
+        if skill_id == "cover-image":
+            cover_images += 1
         if status != "succeeded" or started_at is None or finished_at is None:
             continue
         seconds += max(0, int((finished_at - started_at).total_seconds()))
-    return len(rows), seconds
+    return len(rows), seconds, cover_images
 
 
 async def compute_usage(
@@ -122,7 +126,7 @@ async def compute_usage(
         session, tenant_id, start, end
     )
     workflow_runs = await _count(session, WorkflowRun, tenant_id, start, end)
-    media_jobs, media_seconds = await _media_usage(
+    media_jobs, media_seconds, cover_images = await _media_usage(
         session, tenant_id, start, end
     )
     return {
@@ -133,4 +137,5 @@ async def compute_usage(
         "run.workflow": workflow_runs,
         "media.jobs": media_jobs,
         "media.seconds": media_seconds,
+        "media.images": cover_images,
     }

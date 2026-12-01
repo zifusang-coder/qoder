@@ -64,7 +64,8 @@ async def _workflow_run(session, tenant_id, created_at, usage=None):
 
 
 async def _media_job(
-    session, tenant_id, created_at, started, finished, status="succeeded"
+    session, tenant_id, created_at, started, finished, status="succeeded",
+    skill="short-video"
 ):
     project = Project(tenant_id=tenant_id, title="项目")
     session.add(project)
@@ -73,7 +74,7 @@ async def _media_job(
         MediaJob(
             tenant_id=tenant_id,
             project_id=project.id,
-            skill_id="short-video",
+            skill_id=skill,
             status=status,
             started_at=started,
             finished_at=finished,
@@ -163,7 +164,7 @@ async def test_usage_returns_every_dimension_key_with_zeros(db_session, tenant_f
 
     usage = await compute_usage(db_session, tenant.id, "2026-10")
     assert set(usage) == set(DIMENSION_KEYS)
-    assert len(usage) == 7
+    assert len(usage) == 8
     for key in DIMENSION_KEYS:
         assert usage[key] == 0
         assert isinstance(usage[key], int)
@@ -261,3 +262,40 @@ async def test_media_seconds_only_for_succeeded_jobs_with_timestamps(
     assert usage["media.jobs"] == 5
     # 只有 succeeded 且 started_at/finished_at 都存在的任务贡献时长：60 + 120
     assert usage["media.seconds"] == 180
+
+
+async def test_media_images_counts_cover_jobs_only(db_session, tenant_factory):
+    tenant = await tenant_factory()
+    other = await tenant_factory()
+    inside = datetime(2026, 10, 15, tzinfo=UTC)
+    await _media_job(
+        db_session,
+        tenant.id,
+        inside,
+        inside,
+        inside.replace(minute=1),
+        skill="cover-image",
+    )
+    await _media_job(
+        db_session,
+        tenant.id,
+        inside,
+        inside,
+        inside.replace(minute=2),
+        skill="cover-image",
+    )
+    await _media_job(db_session, tenant.id, inside, inside, inside.replace(minute=3))
+    # 另一租户的 cover-image 任务不计入本租户
+    await _media_job(
+        db_session,
+        other.id,
+        inside,
+        inside,
+        inside.replace(minute=4),
+        skill="cover-image",
+    )
+    await db_session.commit()
+
+    usage = await compute_usage(db_session, tenant.id, "2026-10")
+    assert usage["media.images"] == 2
+    assert usage["media.jobs"] == 3

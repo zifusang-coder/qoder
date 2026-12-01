@@ -19,6 +19,7 @@ DIMENSIONS: tuple[Dimension, ...] = (
     Dimension("run.workflow", "工作流运行", "次"),
     Dimension("media.jobs", "媒体任务", "次"),
     Dimension("media.seconds", "媒体时长", "秒"),
+    Dimension("media.images", "AI 封面生成", "次"),
 )
 
 DIMENSION_MAP: dict[str, Dimension] = {item.key: item for item in DIMENSIONS}
