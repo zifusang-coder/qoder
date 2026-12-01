@@ -13,6 +13,12 @@ import {
   type TrendWatch,
   type WatchList,
 } from "../topics";
+import {
+  relativeTime,
+  sourceBadge,
+  trendSourcePlatformLabel,
+  type TrendSourceList,
+} from "../trendSources";
 import { errorText } from "../types";
 
 const WATCH_PLATFORM_OPTIONS = ["", "weibo", "zhihu", "toutiao"] as const;
@@ -59,6 +65,12 @@ export default function Topics() {
   const topics = useQuery({
     queryKey: ["topics"],
     queryFn: () => api<TopicList>("/topics"),
+  });
+  // 来源健康度仅作展示：请求失败时静默不渲染该行，不影响页面其余部分。
+  const sources = useQuery({
+    queryKey: ["trend-sources"],
+    queryFn: () => api<TrendSourceList>("/trends/sources"),
+    retry: false,
   });
 
   const addWatch = useMutation({
@@ -108,6 +120,8 @@ export default function Topics() {
   const trendItems = trends.data?.items ?? [];
   const watchItems = watches.data?.items ?? [];
   const topicItems = topics.data?.items ?? [];
+  const sourceItems =
+    sources.isSuccess && sources.data ? sources.data.items : [];
 
   function submitWatch(event: FormEvent) {
     event.preventDefault();
@@ -133,6 +147,26 @@ export default function Topics() {
           </p>
         )}
       </div>
+
+      {sourceItems.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          {sourceItems.map((source) => {
+            const badge = sourceBadge(source.status);
+            return (
+              <span
+                key={source.platform}
+                className="inline-flex items-center gap-2 rounded-full border border-line bg-white/80 px-3 py-1 text-xs text-ink-500"
+              >
+                <span className="font-medium text-ink-700">
+                  {trendSourcePlatformLabel(source.platform)}
+                </span>
+                <span className={badge.cls}>{badge.label}</span>
+                <span>最近成功 {relativeTime(source.last_success_at)}</span>
+              </span>
+            );
+          })}
+        </div>
+      )}
 
       <div className="grid gap-6 lg:grid-cols-[1fr_360px]">
         <section className="space-y-3 card p-6">

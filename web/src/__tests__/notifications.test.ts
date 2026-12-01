@@ -103,7 +103,7 @@ describe("labels and tones", () => {
           href: "/analytics", created_at: null,
         },
       ],
-      counts: { approval: 0, review: 0, failure: 0, topic: 0, metrics_unmatched: 1 },
+      counts: { approval: 0, review: 0, failure: 0, topic: 0, metrics_unmatched: 1, trend_source: 0 },
     };
     expect(feed.counts.metrics_unmatched).toBe(1);
     expect(kindLabel("metrics_unmatched")).toBe("数据回收");
