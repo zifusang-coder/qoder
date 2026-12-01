@@ -209,7 +209,7 @@ cd backend && RUN_TEAM_E2E=1 uv run pytest tests/test_team_e2e.py -q
 
 ## 9. 生产部署
 
-`docker-compose.yml` 中 `app` profile 提供 api / worker / migrate / web 四个服务，db 与 redis 复用开发编排（独立端口与卷不变）。
+`docker-compose.yml` 中 `app` profile 提供 api / worker / migrate / web / bot 五个服务，db 与 redis 复用开发编排（独立端口与卷不变）；bot 服务即第 15 节的 publisher-bot。
 
 ```bash
 # 首次或配置变更后
@@ -275,6 +275,7 @@ make docker-down    # 停止容器，保留 pgdata 与 outputs 卷
 
 ```bash
 make test                   # 后端：uv run pytest -q
+cd backend && uv run pytest ../bot -q   # publisher-bot 测试（42 个，见第 15.6 节）
 npm --prefix web run test   # 前端单测（vitest run）
 npm --prefix web run build  # 前端类型检查 + 构建（tsc -b && vite build）
 ```
@@ -414,3 +415,59 @@ curl -X POST http://localhost:8000/api/public/agent/runs \
 - 密钥管理写 `api_key.create` / `api_key.revoke`。
 - 每次公共接口调用写 `api_key.access`，记录接口、方法、HTTP 状态、密钥前缀与名称；请求体、密钥明文均不进入审计。
 - 创建运行仍会额外写 `agent.run.create` / `workflow.run.create`，可在审计页按动作筛选。
+
+## 15. 发布覆盖与多平台分发（publisher-bot）
+
+四个无开放发布接口的平台——小红书（`xiaohongshu`）、视频号（`channels`）、快手（`kuaishou`）、B 站（`bilibili`）——经仓库根目录的 `bot/` 服务以浏览器自动化方式覆盖：机器人用 Playwright Chromium 打开平台创作中心，填好草稿后停在「等待人工确认」，由人在发布页点确认才真正提交。不使用逆向接口、抓包重放或绕过平台限制。
+
+### 15.1 架构与配置
+
+- `bot/` 是独立的 FastAPI 服务（默认 8000 以外端口，编排中为 8090）：`GET /health` 公开，其余接口一律要求 `Authorization: Bearer <BOT_TOKEN>`。`BOT_TOKEN` 未配置时 bot 对非健康检查接口返回 `503 bot_disabled`；后端未配置令牌时返回 `503 bot_not_configured`，bot 不可达时返回 `502 bot_unreachable`（`backend/app/services/bot_client.py` 不回显 URL、令牌或请求体）。
+- 后端 api / worker 经 `BOT_URL` 调用 bot（默认 `http://127.0.0.1:8090`，compose 内为 `http://bot:8090`，服务不对外暴露端口）；`BOT_TOKEN` 两端需一致。
+- bot 自身目录（`bot/settings.py`）：`BROWSER_PROFILES_DIR`（默认仓库根 `browser-profiles/`，扫码登录后按账号落 `<account_id>.json` 的 storage_state，即登录态 cookie——必须持久化，丢失则需重扫码）；`OUTPUTS_DIR`（默认仓库根 `outputs/`，草稿截图写入 `outputs/bot/<task_id>/screen-1.png`，与后端产物共用 outputs 卷）。
+- 媒体与封面路径必须位于 `OUTPUTS_DIR` 内，bot 拒绝目录外的路径（`invalid_media_path`）。
+
+本地运行（依赖装在后端环境里，bot 复用同一 uv 环境）：
+
+```bash
+cd backend && uv sync --extra bot      # 安装 playwright
+uv run playwright install chromium
+BOT_TOKEN=<随机长串> uv run uvicorn bot.main:app --port 8090
+```
+
+后端 `.env` 同步写入 `BOT_TOKEN`（`BOT_URL` 默认即本地 8090）。二维码选择器可按平台用 `QR_SELECTOR_<PLATFORM大写>` 环境变量覆盖（如 `QR_SELECTOR_XIAOHONGSHU`）。
+
+生产编排：`docker-compose.yml` 的 `app` profile 已含 `bot` 服务（同后端镜像，镜像内已安装 playwright 与 chromium，见 `backend/Dockerfile`），挂 `outputs` 与 `browser-profiles` 两个卷，`BOT_TOKEN` 从 `.env` 透传。`make docker-up` 一并拉起；健康检查为容器内 `/health`。
+
+### 15.2 扫码登录（Accounts 页「扫码登录」）
+
+每个平台账号上线时扫一次码建立会话：
+
+- 账号页对小红书/视频号/快手/B 站账号点「扫码登录」：后端代理 `POST /api/accounts/{id}/bot-login`（admin），bot 打开平台登录页截图二维码回传展示；前端轮询 `GET /api/accounts/{id}/bot-login/{session_id}`。
+- 会话状态机 `pending → scanned → confirmed | expired`，TTL 600 秒（10 分钟）；`confirmed` 时 bot 落盘 storage_state、后端回写 `bot_session` 凭据并置 `browser_enabled`，`expired` 需重新发起。
+- 「检查会话」走 `GET /api/accounts/{id}/bot-session`：bot 用已存的登录态打开创作页校验有效性，并同步账号的 `browser_enabled` 标记；平台侧登出后标记自动回落，需重新扫码。
+
+### 15.3 发布语义（awaiting_confirm 与人工确认）
+
+浏览器平台的执行链路与其余平台不同：任务状态 `filling → awaiting_confirm → published | failed | cancelled`。
+
+- 执行任务时 bot 填好平台草稿箱并截图，返回 `awaiting_confirm`——**已进平台草稿箱等待人工确认，尚未真正发布**。后端任务此时状态为 `published` + `bot_state=awaiting_confirm`，发布页展示截图与「确认」按钮。
+- 人工点确认走 `POST /api/publish/jobs/{id}/confirm`：bot 在提交前做 **30–120 秒随机延迟**（模拟真人节奏，降低风控风险），然后同账号串行（per-account 锁）提交并抓取平台发布结果（外部 ID 与链接回写）。
+- **30 分钟未确认自动取消**：任务转 `cancelled`、释放浏览器上下文并清空正文，需要发布时重新执行。
+- 同一账号的填表与提交互不交错；任务终态后仍可查询状态与截图。
+
+### 15.4 每日上限
+
+浏览器平台按租户 × 账号在 24 小时窗口内计数（进入草稿箱即计一次）。上限为租户级系统设置 `publish_daily_limit`，默认 5，admin 在系统设置中读写（`GET/PUT /api/settings/publish-daily-limit`，取值 1–50，变更写审计 `settings.publish_daily_limit`）。超限时执行接口返回 `429 publish_rate_limited`，任务落 `failed`。开放接口类平台不受此上限约束。
+
+### 15.5 一稿多平台分发（Distributions 页）
+
+发布页/项目页可把同一内容一键分发到多个平台账号，生成分发矩阵：`POST /api/distributions` 以内容为源勾选多个（平台 × 账号）目标，逐目标创建独立发布任务；`GET /api/distributions` / `GET /api/distributions/{task_id}` 查看矩阵与各目标进度（浏览器平台目标同样走 awaiting_confirm），`POST /api/distributions/{task_id}/cancel` 取消尚未执行的目标。写入审计 `distribution.create` / `distribution.cancel`。
+
+### 15.6 bot 测试
+
+bot 的 42 个测试在仓库根 `bot/` 下，复用后端 uv 环境提供的 fastapi / pytest / playwright 依赖（浏览器层经 fake backend 注入，不需要真实浏览器）：
+
+```bash
+cd backend && uv run pytest ../bot -q
+```
