@@ -102,6 +102,8 @@ export interface Job {
   external_id: string;
   external_url: string;
   export_path: string;
+  bot_state: string;
+  bot_screenshot: string;
   attempts: number;
   error: string;
   checks: JobChecks;

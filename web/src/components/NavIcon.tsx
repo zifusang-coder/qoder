@@ -46,6 +46,14 @@ const ICONS: Record<NavIconKey, ReactNode> = {
     </>
   ),
   publish: <path d="M4 12l16-8-6 16-2.5-6.5L4 12z" />,
+  distributions: (
+    <>
+      <path d="M6 4v6a4 4 0 0 0 4 4h8" />
+      <path d="M18 10l2.5 2.5L18 15" />
+      <path d="M6 20v-3a3 3 0 0 1 3-3h9" />
+      <path d="M15 11.5L18 14l-3 2.5" />
+    </>
+  ),
   analytics: <path d="M5 20V10M12 20V4M19 20v-7" />,
   settings: (
     <>

@@ -893,6 +893,12 @@ export default function ProjectDetail() {
                     >
                       {pending ? "创建中…" : "创建发布任务"}
                     </button>
+                    <Link
+                      className="rounded border border-line px-3 py-1.5 text-sm text-ink-700 hover:border-brand-300 hover:text-brand-700"
+                      to={`/distributions?project_id=${projectId}&content_id=${content.id}`}
+                    >
+                      多平台分发
+                    </Link>
                     {canWrite &&
                       (confirmDeleteContent === content.id ? (
                         <span className="flex flex-wrap items-center gap-2 rounded border border-coral-100 px-3 py-1.5 text-xs text-coral-600">

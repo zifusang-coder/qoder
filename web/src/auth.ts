@@ -52,6 +52,7 @@ export type NavIconKey =
   | "accounts"
   | "calendar"
   | "publish"
+  | "distributions"
   | "analytics"
   | "settings"
   | "team"
@@ -78,6 +79,7 @@ export const NAV_ITEMS: NavItem[] = [
   { to: "/accounts", label: "发布账号", minRole: "editor", group: "content", icon: "accounts" },
   { to: "/calendar", label: "日历", minRole: "viewer", group: "content", icon: "calendar" },
   { to: "/publish", label: "发布", minRole: "viewer", group: "content", icon: "publish" },
+  { to: "/distributions", label: "分发", minRole: "viewer", group: "content", icon: "distributions" },
   { to: "/analytics", label: "数据", minRole: "viewer", group: "content", icon: "analytics" },
   { to: "/settings", label: "设置", minRole: "admin", group: "manage", icon: "settings" },
   { to: "/team", label: "团队", minRole: "admin", group: "manage", icon: "team" },

@@ -270,6 +270,29 @@ export default function Publish() {
     },
   });
 
+  const confirmBot = useMutation({
+    // 浏览器平台机器人停在 awaiting_confirm 时人工确认发布。
+    mutationFn: (job: Job) =>
+      api<Job>(`/publish/jobs/${job.id}/confirm`, { method: "POST" }),
+    onSuccess: (updated, job) => {
+      qc.invalidateQueries({ queryKey: ["jobs"] });
+      setFeedback({
+        jobId: job.id,
+        kind: "ok",
+        text: updated.external_url
+          ? "已确认发布，链接已回写"
+          : "已确认发布",
+      });
+    },
+    onError: (err, job) => {
+      setFeedback({
+        jobId: job.id,
+        kind: "error",
+        text: errorText(err),
+      });
+    },
+  });
+
   async function togglePreview(job: Job) {
     const opening = previewOpen !== job.id;
     setPreviewOpen(opening ? job.id : "");
@@ -619,6 +642,44 @@ export default function Publish() {
                   ) : null}
                 </div>
               </div>
+
+              {job.bot_state === "awaiting_confirm" && (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded border border-brand-200 bg-brand-50/40 p-3">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-ink-700">
+                      浏览器已生成草稿，等待人工确认发布
+                    </p>
+                    <p className="mt-1 text-xs text-ink-500">
+                      {job.bot_screenshot ? (
+                        <>
+                          已生成截图：
+                          <span className="break-all font-mono">
+                            {job.bot_screenshot}
+                          </span>
+                        </>
+                      ) : (
+                        "暂无截图"
+                      )}
+                    </p>
+                  </div>
+                  {canWrite && (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={confirmBot.isPending}
+                      onClick={() => {
+                        setFeedback(null);
+                        confirmBot.mutate(job);
+                      }}
+                    >
+                      {confirmBot.isPending &&
+                      confirmBot.variables?.id === job.id
+                        ? "确认中…"
+                        : "确认发布"}
+                    </button>
+                  )}
+                </div>
+              )}
 
               {previewOpen === job.id && (
                 <div className="mt-4 max-w-md space-y-2">

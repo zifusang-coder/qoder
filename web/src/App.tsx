@@ -12,6 +12,7 @@ import Billing from "./pages/Billing";
 import Calendar from "./pages/Calendar";
 import ChangePassword from "./pages/ChangePassword";
 import Chat from "./pages/Chat";
+import Distributions from "./pages/Distributions";
 import Login from "./pages/Login";
 import Profiles from "./pages/Profiles";
 import ProjectDetail from "./pages/ProjectDetail";
@@ -105,6 +106,7 @@ export default function App() {
           <Route path="/accounts" element={<Accounts />} />
           <Route path="/calendar" element={<Calendar />} />
           <Route path="/publish" element={<Publish />} />
+          <Route path="/distributions" element={<Distributions />} />
           <Route path="/analytics" element={<Analytics />} />
           <Route
             path="/settings"

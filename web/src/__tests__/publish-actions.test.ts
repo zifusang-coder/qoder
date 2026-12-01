@@ -28,6 +28,8 @@ function job(overrides: Partial<Job> = {}): Job {
     external_id: "",
     external_url: "",
     export_path: "",
+    bot_state: "",
+    bot_screenshot: "",
     attempts: 0,
     error: "",
     checks: {},

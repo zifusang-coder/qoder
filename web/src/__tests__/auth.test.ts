@@ -36,6 +36,7 @@ describe("navigation filtering", () => {
       "/projects",
       "/calendar",
       "/publish",
+      "/distributions",
       "/analytics",
     ]);
   });
