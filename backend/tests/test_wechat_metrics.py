@@ -8,9 +8,13 @@ import respx
 from httpx import Response
 from sqlalchemy import select
 
+from app.deps import get_current_user
+from app.main import app
 from app.models.analytics import AnalyticsSnapshot, AnalyticsUnmatchedArticle
+from app.models.audit import AuditLog
 from app.models.base import DEFAULT_TENANT_ID
 from app.models.project import Content, Project
+from app.models.user import User
 from app.security import encrypt_secret
 from app.services.wechat_metrics import (
     WECHAT_METRIC_MAP,
@@ -360,3 +364,97 @@ async def test_refresh_skips_disabled_account(db_session):
         db_session, account, now=datetime(2026, 11, 26, tzinfo=UTC), days=1
     )
     assert result == {"denied": False, "fetched": 0, "matched": 0, "unmatched": 0}
+
+
+async def test_unmatched_list_and_assign(client, db_session):
+    row = AnalyticsUnmatchedArticle(
+        tenant_id=DEFAULT_TENANT_ID,
+        platform="wechat",
+        title="未匹配文章A",
+        published_at=date(2026, 11, 25),
+        metrics={
+            "daily": {"2026-11-25": {"views": 12, "likes": 1, "shares": 0, "saves": 0}},
+            "totals": {},
+        },
+    )
+    db_session.add(row)
+    await db_session.commit()
+
+    listed = await client.get("/api/analytics/unmatched")
+    assert listed.status_code == 200
+    assert listed.json()[0]["title"] == "未匹配文章A"
+    assert listed.json()[0]["resolved_at"] is None
+
+    content = await _seed_content(db_session, "未匹配文章A")
+    assigned = await client.post(
+        f"/api/analytics/unmatched/{row.id}/assign",
+        json={"content_id": str(content.id)},
+    )
+    assert assigned.status_code == 200
+    body = assigned.json()
+    assert body["resolved_at"] is not None
+    assert body["resolved_content_id"] == str(content.id)
+    snapshot = (
+        await db_session.execute(select(AnalyticsSnapshot))
+    ).scalars().one()
+    assert snapshot.content_id == content.id
+    assert snapshot.views == 12
+    assert snapshot.likes == 1
+
+    audit = (
+        await db_session.execute(select(AuditLog))
+    ).scalars().all()
+    assert any(log.action == "analytics.metrics.assign" for log in audit)
+    assign_log = next(log for log in audit if log.action == "analytics.metrics.assign")
+    assert assign_log.detail == {"content_id": str(content.id)}
+
+
+async def test_unmatched_assign_cross_tenant_404(client, db_session):
+    other = str(uuid.uuid4())
+    row = AnalyticsUnmatchedArticle(
+        tenant_id=other,
+        platform="wechat",
+        title="他人数据",
+        published_at=date(2026, 11, 25),
+        metrics={"daily": {}, "totals": {}},
+    )
+    db_session.add(row)
+    await db_session.commit()
+    resp = await client.post(
+        f"/api/analytics/unmatched/{row.id}/assign",
+        json={"content_id": str(uuid.uuid4())},
+    )
+    assert resp.status_code == 404
+    # 未匹配行不进当前租户列表
+    listed = await client.get("/api/analytics/unmatched")
+    assert listed.status_code == 200
+    assert listed.json() == []
+    assert (
+        await db_session.execute(select(AnalyticsSnapshot))
+    ).scalars().first() is None
+
+
+async def test_unmatched_permissions(client, db_session):
+    viewer = User(
+        id=uuid.uuid4(),
+        tenant_id=DEFAULT_TENANT_ID,
+        email="viewer-unmatched@local",
+        password_hash="x",
+        display_name="Viewer",
+        role="viewer",
+        is_active=True,
+        must_change_password=False,
+        is_platform_admin=False,
+        token_version=0,
+    )
+    db_session.add(viewer)
+    await db_session.commit()
+
+    app.dependency_overrides[get_current_user] = lambda: viewer
+    listed = await client.get("/api/analytics/unmatched")
+    assert listed.status_code == 200
+    forbidden = await client.post(
+        f"/api/analytics/unmatched/{uuid.uuid4()}/assign",
+        json={"content_id": str(uuid.uuid4())},
+    )
+    assert forbidden.status_code == 403

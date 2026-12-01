@@ -1,6 +1,7 @@
 """公众号 datacube 数据回收：抓取、字段映射、按字段合并 upsert 与回收编排。"""
 
-from datetime import datetime, timedelta
+import uuid
+from datetime import UTC, date, datetime, timedelta
 
 import httpx
 from sqlalchemy import func, select
@@ -292,3 +293,55 @@ async def refresh_account_metrics(
     result["unmatched"] = len(unmatched)
     await session.commit()
     return result
+
+
+async def assign_unmatched(
+    session: AsyncSession,
+    *,
+    tenant_id: str,
+    unmatched_id: uuid.UUID,
+    content_id: uuid.UUID,
+    resolved_by: str,
+) -> AnalyticsUnmatchedArticle:
+    """把未匹配文章指派到内容：metrics["daily"] 逐日回写快照，并置 resolved_*。
+
+    跨租户的未匹配行/内容一律按不存在处理（404），不泄露存在性。
+    """
+    row = (
+        await session.execute(
+            select(AnalyticsUnmatchedArticle).where(
+                AnalyticsUnmatchedArticle.id == unmatched_id,
+                AnalyticsUnmatchedArticle.tenant_id == tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise AppError("not_found", "未匹配文章不存在", 404)
+    content = (
+        await session.execute(
+            select(Content).where(
+                Content.id == content_id, Content.tenant_id == tenant_id
+            )
+        )
+    ).scalar_one_or_none()
+    if content is None:
+        raise AppError("not_found", "内容不存在", 404)
+    rows = []
+    for iso, metrics in (row.metrics or {}).get("daily", {}).items():
+        rows.append(
+            {
+                "content_id": content.id,
+                "captured_at": date.fromisoformat(iso),
+                "views": int(metrics.get("views", 0)),
+                "likes": int(metrics.get("likes", 0)),
+                "shares": int(metrics.get("shares", 0)),
+                "saves": int(metrics.get("saves", 0)),
+                "raw": {"source": "wechat_api", "assigned": True},
+            }
+        )
+    await upsert_wechat_metrics(session, tenant_id, rows)
+    row.resolved_content_id = content.id
+    row.resolved_at = datetime.now(UTC)
+    row.resolved_by = resolved_by
+    await session.commit()
+    return row

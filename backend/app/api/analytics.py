@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
 from app.errors import AppError
-from app.models.analytics import AnalyticsImportProfile
+from app.models.analytics import AnalyticsImportProfile, AnalyticsUnmatchedArticle
 from app.models.project import Content, Project
 from app.models.user import User
 from app.permissions import editor_access, viewer_access
@@ -24,6 +24,7 @@ from app.services.analytics import (
 from app.services.analytics_insights import collect_insights
 from app.services.audit import record_best_effort
 from app.services.postmortem import generate_postmortem
+from app.services.wechat_metrics import assign_unmatched
 from app.skills.manifest import ManifestError
 from app.skills.registry import SkillRegistry, get_registry
 from app.skills.runner import ScriptError
@@ -529,3 +530,87 @@ async def postmortem(
             502,
         ) from exc
     return PostmortemOut(**result)
+
+
+class UnmatchedOut(BaseModel):
+    id: str
+    platform: str
+    title: str
+    published_at: date
+    metrics: dict
+    account_id: str | None = None
+    resolved_at: datetime | None = None
+    resolved_content_id: str | None = None
+    created_at: datetime | None = None
+
+
+class AssignIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content_id: uuid.UUID
+
+
+def _unmatched_out(row: AnalyticsUnmatchedArticle) -> UnmatchedOut:
+    return UnmatchedOut(
+        id=str(row.id),
+        platform=row.platform,
+        title=row.title,
+        published_at=row.published_at,
+        metrics=row.metrics or {},
+        account_id=str(row.account_id) if row.account_id else None,
+        resolved_at=row.resolved_at,
+        resolved_content_id=(
+            str(row.resolved_content_id) if row.resolved_content_id else None
+        ),
+        created_at=row.created_at,
+    )
+
+
+@router.get("/unmatched", response_model=list[UnmatchedOut])
+async def list_unmatched(
+    user: User = Depends(viewer_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> list[UnmatchedOut]:
+    rows = (
+        await session.execute(
+            select(AnalyticsUnmatchedArticle)
+            .where(
+                AnalyticsUnmatchedArticle.tenant_id == user.tenant_id,
+                AnalyticsUnmatchedArticle.resolved_at.is_(None),
+            )
+            .order_by(
+                AnalyticsUnmatchedArticle.published_at.desc(),
+                AnalyticsUnmatchedArticle.id,
+            )
+            .limit(100)
+        )
+    ).scalars().all()
+    return [_unmatched_out(row) for row in rows]
+
+
+@router.post("/unmatched/{unmatched_id}/assign", response_model=UnmatchedOut)
+async def assign_unmatched_article(
+    unmatched_id: uuid.UUID,
+    payload: AssignIn,
+    request: Request,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> UnmatchedOut:
+    row = await assign_unmatched(
+        session,
+        tenant_id=user.tenant_id,
+        unmatched_id=unmatched_id,
+        content_id=payload.content_id,
+        resolved_by=user.email,
+    )
+    await record_best_effort(
+        session,
+        tenant_id=user.tenant_id,
+        action="analytics.metrics.assign",
+        actor=user,
+        resource_type="analytics_unmatched_article",
+        resource_id=str(row.id),
+        detail={"content_id": str(payload.content_id)},
+        request=request,
+    )
+    return _unmatched_out(row)
