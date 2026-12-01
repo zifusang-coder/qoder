@@ -352,3 +352,43 @@ async def test_trends_sources_viewer_can_read(db_session):
         response = await client.get("/api/trends/sources")
     assert response.status_code == 200, response.text
     assert len(response.json()["items"]) == 3
+
+
+async def test_trends_sources_excludes_aggregator_when_unconfigured(
+    auth_client, auth_headers, monkeypatch
+):
+    # 未配置 trends_aggregator_url：/trends/sources 不返回 aggregator 源
+    from types import SimpleNamespace
+
+    from app.api import topics as topics_module
+
+    monkeypatch.setattr(
+        topics_module, "get_settings", lambda: SimpleNamespace(trends_aggregator_url="")
+    )
+    response = await auth_client.get("/api/trends/sources", headers=auth_headers)
+    assert response.status_code == 200, response.text
+    items = {row["platform"]: row for row in response.json()["items"]}
+    assert set(items) == {"weibo", "zhihu", "toutiao"}
+
+
+async def test_trends_sources_includes_aggregator_when_configured(
+    auth_client, auth_headers, monkeypatch
+):
+    # 配置 trends_aggregator_url 后多返回 aggregator 源；无健康度行时状态 unknown
+    from types import SimpleNamespace
+
+    from app.api import topics as topics_module
+
+    monkeypatch.setattr(
+        topics_module,
+        "get_settings",
+        lambda: SimpleNamespace(trends_aggregator_url="https://agg.example.com/hot"),
+    )
+    response = await auth_client.get("/api/trends/sources", headers=auth_headers)
+    assert response.status_code == 200, response.text
+    items = {row["platform"]: row for row in response.json()["items"]}
+    assert set(items) == {"weibo", "zhihu", "toutiao", "aggregator"}
+    assert items["aggregator"]["status"] == "unknown"
+    assert items["aggregator"]["consecutive_failures"] == 0
+    assert items["aggregator"]["last_success_at"] is None
+    assert items["aggregator"]["last_error_code"] == ""

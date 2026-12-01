@@ -74,6 +74,9 @@ class Settings(BaseSettings):
     # 热榜抓取 Cookie（可选）：微博/知乎主端点需要登录态时注入请求头
     trends_weibo_cookie: str = ""
     trends_zhihu_cookie: str = ""
+    # 可选聚合热榜源（如 RSSHub）：配置 URL 后启用，token 以 Bearer 头携带
+    trends_aggregator_url: str = ""
+    trends_aggregator_token: str = ""
 
     @model_validator(mode="after")
     def _reject_dev_secrets_outside_dev(self) -> "Settings":

@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.db import get_session
 from app.errors import AppError
 from app.models.profile import Profile
@@ -21,8 +22,14 @@ trends_router = APIRouter(prefix="/trends", tags=["trends"])
 router = APIRouter(prefix="/topics", tags=["topics"])
 
 TOPIC_STATUSES = {"suggested", "selected", "archived"}
-# 官方三源；aggregator 聚合源在 Task 5 接入后加入此清单
-TREND_SOURCE_PLATFORMS = ("weibo", "zhihu", "toutiao")
+# 官方三源 + 可选聚合源；aggregator 仅在配置 trends_aggregator_url 时启用
+TREND_SOURCE_PLATFORMS = ("weibo", "zhihu", "toutiao", "aggregator")
+
+
+def _active_source_platforms() -> tuple[str, ...]:
+    if get_settings().trends_aggregator_url.strip():
+        return TREND_SOURCE_PLATFORMS
+    return TREND_SOURCE_PLATFORMS[:3]
 
 
 class WatchIn(BaseModel):
@@ -212,26 +219,37 @@ async def list_trend_sources(
     user: User = Depends(viewer_access),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> TrendSourceList:
+    platforms = _active_source_platforms()
     rows = (
         await session.execute(
             select(TrendSourceHealth).where(
-                TrendSourceHealth.platform.in_(TREND_SOURCE_PLATFORMS)
+                TrendSourceHealth.platform.in_(platforms)
             )
         )
     ).scalars().all()
     health = {row.platform: row for row in rows}
     items = []
-    for platform in TREND_SOURCE_PLATFORMS:
-        row = health.get(platform)
-        items.append(
-            TrendSourceOut(
-                platform=platform,
-                status=source_status(row.consecutive_failures) if row else "unknown",
-                consecutive_failures=row.consecutive_failures if row else 0,
-                last_success_at=row.last_success_at if row else None,
-                last_error_code=row.last_error_code if row else "",
+    for platform in platforms:
+        if (row := health.get(platform)) is not None:
+            items.append(
+                TrendSourceOut(
+                    platform=platform,
+                    status=source_status(row.consecutive_failures),
+                    consecutive_failures=row.consecutive_failures,
+                    last_success_at=row.last_success_at,
+                    last_error_code=row.last_error_code,
+                )
             )
-        )
+        else:
+            items.append(
+                TrendSourceOut(
+                    platform=platform,
+                    status="unknown",
+                    consecutive_failures=0,
+                    last_success_at=None,
+                    last_error_code="",
+                )
+            )
     return TrendSourceList(items=items)
 
 

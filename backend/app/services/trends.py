@@ -174,6 +174,38 @@ def parse_toutiao(payload: dict) -> list[TrendRecord]:
 
 PARSERS = {"weibo": parse_weibo, "zhihu": parse_zhihu, "toutiao": parse_toutiao}
 
+
+def parse_aggregator(payload: dict | list, source_name: str = "rsshub") -> list[TrendRecord]:
+    """聚合源（如 RSSHub）条目归一化：顶层 list 或 {"items": [...]} 两种形态。
+
+    每项 title 必填非空（缺失跳过）；id/url/hot/heat 可选。
+    platform 记为 ``agg:{source_name}`` 以与官方三源的 external_id 前缀隔离。
+    """
+    items = payload if isinstance(payload, list) else payload.get("items") or []
+    platform = f"agg:{source_name}"[:32]
+    records: list[TrendRecord] = []
+    for index, item in enumerate(items, 1):
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        raw_id = item.get("id") or title
+        raw_heat = item.get("hot")
+        if raw_heat is None:
+            raw_heat = item.get("heat")
+        records.append(
+            TrendRecord(
+                platform=platform,
+                external_id=f"agg:{source_name}:{raw_id}"[:128],
+                title=title[:300],
+                url=str(item.get("url") or "")[:500],
+                heat=_heat(raw_heat),
+                rank=index,
+            )
+        )
+        if len(records) >= 100:
+            break
+    return records
+
 # 每来源多端点候选：(url, parser)。候选顺序尝试；HTTP 200 且解析出非空记录才算该候选成功。
 SOURCE_CANDIDATES: dict[str, list[tuple[str, ParserFunc]]] = {
     "weibo": [
@@ -272,19 +304,67 @@ async def _fetch_one_source(
     return TrendSourceOutcome(platform, [], False, error_code, endpoint_index)
 
 
+async def _fetch_aggregator(
+    client: httpx.AsyncClient,
+    *,
+    url: str,
+    token: str = "",
+    backoff: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> TrendSourceOutcome:
+    """抓取聚合源（单端点，无候选回退）：失败重试 ≤2 次，退避同官方源。"""
+    headers = {"User-Agent": USER_AGENT}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    error_code = "EmptyParse"
+    for attempt in range(3):
+        try:
+            response = await client.get(url, headers=headers)
+            response.raise_for_status()
+            records = parse_aggregator(response.json())
+        except Exception as exc:  # noqa: BLE001 - 与官方源一致的异常归一化，绝不外抛
+            error_code = _error_code(exc)
+            if attempt < 2:
+                await backoff(0.5 * (2**attempt))
+                continue
+            break  # 重试耗尽
+        if records:
+            return TrendSourceOutcome("aggregator", records, True, "", 0)
+        error_code = "EmptyParse"
+        break  # 200 但解析为空：单端点无回退
+    logger.warning(
+        "趋势源抓取失败 platform=aggregator endpoint_index=0 error_code=%s",
+        error_code,
+    )
+    return TrendSourceOutcome("aggregator", [], False, error_code, 0)
+
+
 async def fetch_all_sources(
     client: httpx.AsyncClient | None = None,
     now: datetime | None = None,
     backoff: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> list[TrendSourceOutcome]:
-    """抓取全部来源，返回每来源一个 outcome（含失败来源，records=[]）。"""
+    """抓取全部来源，返回每来源一个 outcome（含失败来源，records=[]）。
+
+    配置 ``trends_aggregator_url`` 后追加聚合源 "aggregator"（单端点、可选 Bearer token）。
+    """
     owns = client is None
     client = client or httpx.AsyncClient(timeout=TIMEOUT)
     try:
-        return [
+        outcomes = [
             await _fetch_one_source(client, platform, now=now, backoff=backoff)
             for platform in SOURCE_CANDIDATES
         ]
+        settings = get_settings()
+        if settings.trends_aggregator_url.strip():
+            outcomes.append(
+                await _fetch_aggregator(
+                    client,
+                    url=settings.trends_aggregator_url.strip(),
+                    token=settings.trends_aggregator_token.strip(),
+                    backoff=backoff,
+                )
+            )
+        return outcomes
     finally:
         if owns:
             await client.aclose()

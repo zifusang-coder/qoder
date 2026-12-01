@@ -15,6 +15,7 @@ from app.services.trends import (
     fetch_all_sources,
     fetch_trends,
     match_watches,
+    parse_aggregator,
     parse_weibo,
     parse_zhihu,
     sync_trends,
@@ -30,6 +31,7 @@ WEIBO_MOBILE = (
 ZHIHU = "https://www.zhihu.com/api/v3/feed/topstory/hot-lists/total?limit=50"
 ZHIHU_FALLBACK = "https://api.zhihu.com/topstory/hot-list?limit=50"
 TOUTIAO = "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc"
+AGGREGATOR = "https://agg.example.com/hot/items"
 
 WEIBO_MOBILE_PAYLOAD = {
     "data": {"cards": [{"card_group": [{"desc": "热搜词", "scheme": "https://m.weibo.cn/1"}]}]}
@@ -40,6 +42,17 @@ NOW = datetime.now(UTC)
 
 async def _no_sleep(_seconds: float) -> None:
     pass
+
+
+def _fake_settings(**overrides) -> SimpleNamespace:
+    base: dict[str, str] = {
+        "trends_weibo_cookie": "",
+        "trends_zhihu_cookie": "",
+        "trends_aggregator_url": "",
+        "trends_aggregator_token": "",
+    }
+    base.update(overrides)
+    return SimpleNamespace(**base)
 
 
 @respx.mock
@@ -89,10 +102,9 @@ async def test_fetch_all_sources_reports_failure_without_raising():
 @respx.mock
 async def test_weibo_cookie_sent_when_configured(monkeypatch):
     # 配置 trends_weibo_cookie 后微博请求带 Cookie；知乎未配置则不带
-    fake_settings = SimpleNamespace(
-        trends_weibo_cookie="SUB=weibo-session", trends_zhihu_cookie=""
+    monkeypatch.setattr(
+        trends_module, "get_settings", lambda: _fake_settings(trends_weibo_cookie="SUB=weibo-session")
     )
-    monkeypatch.setattr(trends_module, "get_settings", lambda: fake_settings)
     weibo_route = respx.get(WEIBO).mock(
         return_value=httpx.Response(
             200, json={"data": {"realtime": [{"word": "微博热榜", "num": 100}]}}
@@ -530,3 +542,163 @@ async def test_sync_trends_normal_path_writes_ok_health(db_session):
         assert row.consecutive_failures == 0
         assert row.last_status == "ok"
         assert row.last_success_at is not None
+
+
+# ---------- 可选聚合源（Task 5） ----------
+
+
+def test_parse_aggregator_accepts_top_level_list_and_items_wrapper():
+    # 两种形态：顶层 list 与 {"items": [...]}，归一化结果一致
+    items = [{"id": "a1", "title": "聚合标题", "url": "https://agg/1", "hot": 12}]
+    for payload in (items, {"items": items}):
+        records = parse_aggregator(payload)
+        assert len(records) == 1
+        assert records[0].platform == "agg:rsshub"
+        assert records[0].external_id == "agg:rsshub:a1"
+        assert records[0].title == "聚合标题"
+        assert records[0].url == "https://agg/1"
+        assert records[0].heat == 12.0
+
+
+def test_parse_aggregator_uses_heat_when_hot_missing_and_title_as_id():
+    # 无 hot 时取 heat；无 id 时退回 title 作 external_id 尾段
+    records = parse_aggregator({"items": [{"title": "聚合兜底", "heat": 3}]})
+
+    assert records[0].heat == 3.0
+    assert records[0].external_id == "agg:rsshub:聚合兜底"
+
+
+def test_parse_aggregator_skips_items_without_title():
+    records = parse_aggregator({"items": [{"id": "1"}, {"title": "  "}, {"title": "ok"}]})
+
+    assert [r.title for r in records] == ["ok"]
+
+
+def test_parse_aggregator_truncates_overlong_fields():
+    source_name = "s" * 60
+    records = parse_aggregator(
+        {"items": [{"id": "i" * 200, "title": "t" * 400, "url": "u" * 600}]},
+        source_name,
+    )
+
+    assert len(records) == 1
+    assert records[0].platform == f"agg:{source_name}"[:32]
+    assert len(records[0].platform) <= 32
+    assert len(records[0].external_id) <= 128
+    assert records[0].external_id.startswith("agg:s")
+    assert len(records[0].title) == 300
+    assert len(records[0].url) == 500
+
+
+@respx.mock
+async def test_fetch_all_sources_without_aggregator_url_omits_source(monkeypatch):
+    # 未配置 trends_aggregator_url：outcomes 不含 aggregator
+    monkeypatch.setattr(trends_module, "get_settings", lambda: _fake_settings())
+    respx.get(url__regex=r"weibo|zhihu|toutiao").mock(return_value=httpx.Response(403))
+
+    outcomes = await fetch_all_sources(None, now=NOW, backoff=_no_sleep)
+
+    assert {o.platform for o in outcomes} == {"weibo", "zhihu", "toutiao"}
+
+
+@respx.mock
+async def test_fetch_all_sources_with_aggregator_fetches_with_token(monkeypatch):
+    # 配置后追加 aggregator outcome；token 以 Bearer 头透传；记录平台为 agg:rsshub
+    monkeypatch.setattr(
+        trends_module,
+        "get_settings",
+        lambda: _fake_settings(
+            trends_aggregator_url=AGGREGATOR, trends_aggregator_token="tok-1"
+        ),
+    )
+    agg_route = respx.get(AGGREGATOR).mock(
+        return_value=httpx.Response(200, json={"items": [{"id": "a9", "title": "聚合热", "hot": 5}]})
+    )
+    respx.get(url__regex=r"weibo|zhihu|toutiao").mock(return_value=httpx.Response(403))
+
+    outcomes = await fetch_all_sources(None, now=NOW, backoff=_no_sleep)
+
+    agg = next(o for o in outcomes if o.platform == "aggregator")
+    assert agg.ok
+    assert agg.endpoint_index == 0
+    assert [(r.platform, r.external_id) for r in agg.records] == [("agg:rsshub", "agg:rsshub:a9")]
+    request = agg_route.calls.last.request
+    assert request.headers["Authorization"] == "Bearer tok-1"
+
+
+@respx.mock
+async def test_fetch_all_sources_with_aggregator_403_fails_gracefully(monkeypatch):
+    # 聚合端点 403：aggregator outcome ok=False，error_code 只含状态码
+    monkeypatch.setattr(
+        trends_module, "get_settings", lambda: _fake_settings(trends_aggregator_url=AGGREGATOR)
+    )
+    respx.get(url__regex=r"weibo|zhihu|toutiao|agg\.example").mock(
+        return_value=httpx.Response(403)
+    )
+
+    outcomes = await fetch_all_sources(None, now=NOW, backoff=_no_sleep)
+
+    agg = next(o for o in outcomes if o.platform == "aggregator")
+    assert not agg.ok
+    assert agg.records == []
+    assert "403" in agg.error_code
+
+
+@respx.mock
+async def test_sync_trends_with_aggregator_persists_records_and_health(
+    db_session, monkeypatch
+):
+    # 配置后 sync_trends 落库 agg:rsshub 记录，健康度按 platform=aggregator 写一行 ok
+    monkeypatch.setattr(
+        trends_module, "get_settings", lambda: _fake_settings(trends_aggregator_url=AGGREGATOR)
+    )
+    respx.get(WEIBO).mock(
+        return_value=httpx.Response(200, json={"data": {"realtime": [{"word": "微博热榜", "num": 100}]}})
+    )
+    respx.get(ZHIHU).mock(
+        return_value=httpx.Response(
+            200, json={"data": [{"target": {"id": 42, "title": "知乎热榜"}, "detail_text": "1"}]}
+        )
+    )
+    respx.get(TOUTIAO).mock(
+        return_value=httpx.Response(
+            200, json={"data": [{"Title": "头条热榜", "Url": "https://t/1", "HotValue": "9"}]}
+        )
+    )
+    respx.get(AGGREGATOR).mock(
+        return_value=httpx.Response(200, json={"items": [{"id": "a9", "title": "聚合热", "hot": 5}]})
+    )
+
+    result = await sync_trends(db_session, now=NOW, backoff=_no_sleep)
+
+    assert result["sources"] == {
+        "weibo": True,
+        "zhihu": True,
+        "toutiao": True,
+        "aggregator": True,
+    }
+    item = (
+        await db_session.execute(select(TrendItem).where(TrendItem.platform == "agg:rsshub"))
+    ).scalars().one()
+    assert item.title == "聚合热"
+    row = await _health_row(db_session, "aggregator")
+    assert row.last_status == "ok"
+    assert row.consecutive_failures == 0
+
+
+@respx.mock
+async def test_sync_trends_with_aggregator_403_writes_failed_health(db_session, monkeypatch):
+    # 聚合端点 403：健康度行 platform=aggregator 记 failed
+    monkeypatch.setattr(
+        trends_module, "get_settings", lambda: _fake_settings(trends_aggregator_url=AGGREGATOR)
+    )
+    respx.get(url__regex=r"weibo|zhihu|toutiao|agg\.example").mock(
+        return_value=httpx.Response(403)
+    )
+
+    await sync_trends(db_session, now=NOW, backoff=_no_sleep)
+
+    row = await _health_row(db_session, "aggregator")
+    assert row.consecutive_failures == 1
+    assert row.last_status == "failed"
+    assert "403" in row.last_error_code
