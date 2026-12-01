@@ -44,6 +44,27 @@ class TrendItem(Base, UUIDMixin, TimestampMixin):
     extra: Mapped[dict] = mapped_column(JSONType, default=dict)
 
 
+class TrendSourceHealth(Base, UUIDMixin, TimestampMixin):
+    """热榜来源健康度：全租户共享的观测数据，不挂 tenant_id。
+
+    ``platform`` 唯一；``sync_trends`` 每轮按抓取成败 upsert 这一行的
+    连续失败计数与最近状态，供健康度 API 与通知派生消费。
+    """
+
+    __tablename__ = "trend_source_health"
+
+    platform: Mapped[str] = mapped_column(String(32), unique=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(
+        UtcDateTime, nullable=True
+    )
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0)
+    last_status: Mapped[str] = mapped_column(String(16), default="ok")
+    last_error_code: Mapped[str] = mapped_column(String(64), default="")
+    recovered_at: Mapped[datetime | None] = mapped_column(
+        UtcDateTime, nullable=True
+    )
+
+
 class TrendWatch(TenantScoped):
     __tablename__ = "trend_watches"
     __table_args__ = (

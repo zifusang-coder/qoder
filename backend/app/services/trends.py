@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.models.tenant import Tenant
-from app.models.topic import TopicIdea, TrendItem, TrendWatch
+from app.models.topic import TopicIdea, TrendItem, TrendSourceHealth, TrendWatch
 
 logger = logging.getLogger(__name__)
 
@@ -417,11 +417,76 @@ async def match_watches(
     return created
 
 
+async def update_source_health(
+    session: AsyncSession,
+    platform: str,
+    *,
+    ok: bool,
+    error_code: str,
+    now: datetime,
+) -> None:
+    """按 platform upsert 一行来源健康度。
+
+    成功：``consecutive_failures`` 清零、``last_status="ok"``、
+    ``last_success_at=now``；若此前有过失败则同时记 ``recovered_at=now``。
+    失败：失败计数 +1、``last_status="failed"``、记录 ``error_code``。
+    调用方负责提交事务（``sync_trends`` 在抓取后统一 commit）。
+    """
+    row = (
+        await session.execute(
+            select(TrendSourceHealth).where(TrendSourceHealth.platform == platform)
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        row = TrendSourceHealth(
+            platform=platform,
+            consecutive_failures=0,
+            last_status="ok",
+            last_error_code="",
+        )
+        session.add(row)
+    if ok:
+        had_failures = row.consecutive_failures > 0
+        row.consecutive_failures = 0
+        row.last_status = "ok"
+        row.last_success_at = now
+        row.last_error_code = ""
+        if had_failures:
+            row.recovered_at = now
+    else:
+        row.consecutive_failures += 1
+        row.last_status = "failed"
+        row.last_error_code = error_code[:64]
+
+
 async def sync_trends(
-    session: AsyncSession, *, now: datetime | None = None
-) -> dict[str, int]:
+    session: AsyncSession,
+    *,
+    now: datetime | None = None,
+    backoff: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> dict:
     current = now or datetime.now(UTC)
-    records = await fetch_trends()
+    outcomes = await fetch_all_sources(now=current, backoff=backoff)
+    records: list[TrendRecord] = []
+    sources: dict[str, bool] = {}
+    for outcome in outcomes:
+        sources[outcome.platform] = outcome.ok
+        if outcome.ok:
+            records.extend(outcome.records)
+        await update_source_health(
+            session,
+            outcome.platform,
+            ok=outcome.ok,
+            error_code=outcome.error_code,
+            now=current,
+        )
+    # 健康度写入与后续落库共用这一条事务链路，先提交保证观测数据不丢
+    await session.commit()
     inserted = await upsert_trends(session, records, current)
     matched = await match_watches(session, now=current)
-    return {"fetched": len(records), "inserted": inserted, "matched": matched}
+    return {
+        "fetched": len(records),
+        "inserted": inserted,
+        "matched": matched,
+        "sources": sources,
+    }

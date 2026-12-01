@@ -8,7 +8,7 @@ import respx
 from sqlalchemy import select
 
 from app import worker
-from app.models.topic import TopicIdea, TrendItem, TrendWatch
+from app.models.topic import TopicIdea, TrendItem, TrendSourceHealth, TrendWatch
 from app.services import trends as trends_module
 from app.services.trends import (
     TrendRecord,
@@ -17,6 +17,8 @@ from app.services.trends import (
     match_watches,
     parse_weibo,
     parse_zhihu,
+    sync_trends,
+    update_source_health,
     upsert_trends,
 )
 
@@ -397,3 +399,134 @@ async def test_refresh_trends_job_swallows_errors(monkeypatch, db_session):
     monkeypatch.setattr(worker, "sync_trends", boom)
     ctx = nullcontext(db_session)
     assert await worker.refresh_trends_job(session_factory=lambda: ctx) is None
+
+
+async def _health_row(db_session, platform):
+    return (
+        await db_session.execute(
+            select(TrendSourceHealth).where(TrendSourceHealth.platform == platform)
+        )
+    ).scalar_one()
+
+
+async def test_update_source_health_success_resets_and_marks_recovery(db_session):
+    # 先失败一次，再成功：consecutive_failures 清零、recovered_at 记录恢复时刻
+    t0 = datetime(2026, 11, 30, 8, 0, tzinfo=UTC)
+    t1 = datetime(2026, 11, 30, 9, 0, tzinfo=UTC)
+    await update_source_health(
+        db_session, "weibo", ok=False, error_code="HTTPStatusError:403", now=t0
+    )
+    await db_session.commit()
+
+    await update_source_health(
+        db_session, "weibo", ok=True, error_code="", now=t1
+    )
+    await db_session.commit()
+
+    row = await _health_row(db_session, "weibo")
+    assert row.consecutive_failures == 0
+    assert row.last_status == "ok"
+    assert row.last_success_at == t1
+    assert row.recovered_at == t1
+
+
+async def test_update_source_health_success_without_failures_skips_recovery(db_session):
+    # 从未失败过的来源成功：不写 recovered_at
+    now = datetime(2026, 11, 30, 8, 0, tzinfo=UTC)
+    await update_source_health(db_session, "zhihu", ok=True, error_code="", now=now)
+    await db_session.commit()
+
+    row = await _health_row(db_session, "zhihu")
+    assert row.consecutive_failures == 0
+    assert row.last_status == "ok"
+    assert row.last_success_at == now
+    assert row.recovered_at is None
+
+
+async def test_update_source_health_failure_accumulates(db_session):
+    # 连续失败累加并记录 error_code；跨成功清零后再失败重新从 1 计
+    t0 = datetime(2026, 11, 30, 8, 0, tzinfo=UTC)
+    t1 = t0 + timedelta(minutes=20)
+    t2 = t1 + timedelta(minutes=20)
+    await update_source_health(
+        db_session, "toutiao", ok=False, error_code="HTTPStatusError:403", now=t0
+    )
+    await update_source_health(
+        db_session, "toutiao", ok=False, error_code="ConnectError", now=t1
+    )
+    await db_session.commit()
+
+    row = await _health_row(db_session, "toutiao")
+    assert row.consecutive_failures == 2
+    assert row.last_status == "failed"
+    assert row.last_error_code == "ConnectError"
+    assert row.last_success_at is None
+
+    await update_source_health(
+        db_session, "toutiao", ok=True, error_code="", now=t2
+    )
+    await update_source_health(
+        db_session, "toutiao", ok=False, error_code="EmptyParse", now=t2
+    )
+    await db_session.commit()
+
+    row = await _health_row(db_session, "toutiao")
+    assert row.consecutive_failures == 1
+    assert row.last_error_code == "EmptyParse"
+
+
+@respx.mock
+async def test_sync_trends_all_403_writes_failed_health(db_session):
+    # respx 全 403：三来源各写一行 failed 健康度（failures=1、error_code 含 403）
+    respx.get(url__regex=r"weibo|zhihu|toutiao|m\.weibo").mock(
+        return_value=httpx.Response(403)
+    )
+
+    result = await sync_trends(db_session, now=NOW, backoff=_no_sleep)
+
+    assert result["fetched"] == 0
+    assert result["inserted"] == 0
+    assert result["matched"] == 0
+    assert result["sources"] == {"weibo": False, "zhihu": False, "toutiao": False}
+
+    rows = (await db_session.execute(select(TrendSourceHealth))).scalars().all()
+    assert len(rows) == 3
+    assert {row.platform for row in rows} == {"weibo", "zhihu", "toutiao"}
+    for row in rows:
+        assert row.consecutive_failures == 1
+        assert row.last_status == "failed"
+        assert "403" in row.last_error_code
+
+
+@respx.mock
+async def test_sync_trends_normal_path_writes_ok_health(db_session):
+    # 正常路径：三来源 ok 行、last_success_at 有值；返回 dict 保留旧键
+    respx.get(WEIBO).mock(
+        return_value=httpx.Response(
+            200, json={"data": {"realtime": [{"word": "微博热榜", "num": 100}]}}
+        )
+    )
+    respx.get(ZHIHU).mock(
+        return_value=httpx.Response(
+            200, json={"data": [{"target": {"id": 42, "title": "知乎热榜"}, "detail_text": "1"}]},
+        )
+    )
+    respx.get(TOUTIAO).mock(
+        return_value=httpx.Response(
+            200, json={"data": [{"Title": "头条热榜", "Url": "https://t/1", "HotValue": "9"}]},
+        )
+    )
+
+    result = await sync_trends(db_session, now=NOW, backoff=_no_sleep)
+
+    assert result["sources"] == {"weibo": True, "zhihu": True, "toutiao": True}
+    assert set(result) == {"fetched", "inserted", "matched", "sources"}
+    assert result["fetched"] == 3
+    assert result["inserted"] == 3
+
+    rows = (await db_session.execute(select(TrendSourceHealth))).scalars().all()
+    assert len(rows) == 3
+    for row in rows:
+        assert row.consecutive_failures == 0
+        assert row.last_status == "ok"
+        assert row.last_success_at is not None

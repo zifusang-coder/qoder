@@ -1266,7 +1266,7 @@ async def refresh_trends_job(
         [], AbstractAsyncContextManager[AsyncSession]
     ] = SessionLocal,
     now: datetime | None = None,
-) -> dict[str, int] | None:
+) -> dict | None:
     """抓取公开热榜并匹配租户关键词；任何失败只记录，不影响下一次 cron。"""
     async with session_factory() as session:
         try:

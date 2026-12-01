@@ -1,1 +1,6 @@
-from app.models.topic import TopicIdea, TrendItem, TrendWatch  # noqa: F401
+from app.models.topic import (  # noqa: F401
+    TopicIdea,
+    TrendItem,
+    TrendSourceHealth,
+    TrendWatch,
+)
