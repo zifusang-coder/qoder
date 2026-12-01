@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { FALLBACK_PLATFORMS } from "../platforms";
 import {
   BOT_LOGIN_POLL_MS,
+  browserEnabledSessionLabel,
   browserPlatformKeys,
   browserPlatforms,
   isBrowserPlatform,
@@ -33,6 +34,23 @@ describe("浏览器会话纯函数", () => {
     expect(sessionStatusLabel(false)).toBe("已失效");
     expect(sessionStatusLabel(null)).toBe("未登录");
     expect(sessionStatusLabel(undefined)).toBe("未登录");
+  });
+
+  it("browserEnabledSessionLabel 保留 undefined 为未登录，不把未登录压成已失效", () => {
+    // 从未登录过的浏览器账号：meta 无 browser_enabled（后端只在确认/检查后写入）
+    expect(browserEnabledSessionLabel(undefined)).toBe("未登录");
+    expect(browserEnabledSessionLabel({})).toBe("未登录");
+    expect(browserEnabledSessionLabel({ author: "运营" })).toBe("未登录");
+    // 布尔值正常映射
+    expect(browserEnabledSessionLabel({ browser_enabled: true })).toBe("有效");
+    expect(
+      browserEnabledSessionLabel({ browser_enabled: false }),
+    ).toBe("已失效");
+    // 非布尔脏数据按未知处理，不猜测为 false
+    expect(
+      browserEnabledSessionLabel({ browser_enabled: "true" }),
+    ).toBe("未登录");
+    expect(browserEnabledSessionLabel({ browser_enabled: 0 })).toBe("未登录");
   });
 
   it("qrDataUrl 生成 data URL，空或非法输入返回空串", () => {

@@ -3,13 +3,14 @@ import { FormEvent, useEffect, useState } from "react";
 import { useAuth } from "../auth-context";
 import { api } from "../client";
 import {
-  BOT_LOGIN_POLL_MS,
   type BotLoginStart,
   type BotLoginStatus,
   type BotSessionStatus,
+  botLoginRefetchInterval,
   botLoginStateLabel,
   isBotLoginTerminal,
   isBrowserPlatform,
+  browserEnabledSessionLabel,
   qrDataUrl,
   sessionStatusLabel,
 } from "../botSessions";
@@ -144,7 +145,7 @@ export default function Accounts() {
       ),
     enabled: loginSession !== null,
     refetchInterval: (query) =>
-      isBotLoginTerminal(query.state.data?.state) ? false : BOT_LOGIN_POLL_MS,
+      botLoginRefetchInterval(query.state.error, query.state.data?.state),
   });
 
   useEffect(() => {
@@ -673,9 +674,7 @@ export default function Accounts() {
                             className={`h-2 w-2 rounded-full ${sessionDotClass(account.meta?.browser_enabled)}`}
                           />
                           <span className="font-medium text-ink-700">
-                            {sessionStatusLabel(
-                              account.meta?.browser_enabled === true,
-                            )}
+                            {browserEnabledSessionLabel(account.meta)}
                           </span>
                           {typeof account.meta?.session_expires_at === "string" &&
                             account.meta.session_expires_at && (
@@ -770,9 +769,21 @@ export default function Accounts() {
                             )}
                             <div className="space-y-1 text-xs text-ink-500">
                               <p className="font-medium text-ink-700">
-                                {botLoginStateLabel(botLoginStatus.data?.state)}
+                                {botLoginStatus.isError
+                                  ? "登录状态查询失败"
+                                  : botLoginStateLabel(
+                                      botLoginStatus.data?.state,
+                                    )}
                               </p>
-                              <p>请使用平台 App 扫码，确认后自动启用浏览器发布。</p>
+                              {botLoginStatus.isError ? (
+                                <InlineError>
+                                  {errorText(botLoginStatus.error)}，请重新获取二维码。
+                                </InlineError>
+                              ) : (
+                                <p>
+                                  请使用平台 App 扫码，确认后自动启用浏览器发布。
+                                </p>
+                              )}
                               <button
                                 type="button"
                                 className="rounded px-2 py-1 text-ink-500 hover:text-ink-900"
