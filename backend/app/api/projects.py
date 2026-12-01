@@ -156,6 +156,10 @@ class MediaIn(BaseModel):
         str, StringConstraints(pattern=r"^[+-]\d{1,2}%$")
     ] = "+0%"
     instructions: str = Field(default="", max_length=1000)
+    subtitle: str | None = Field(default=None, max_length=80)
+    style: str = Field(default="杂志简约", max_length=60)
+    ratio: Literal["wechat_cover", "xhs_first", "video_cover"] = "wechat_cover"
+    link_content_id: uuid.UUID | None = None
 
 
 class MediaFileOut(BaseModel):
@@ -659,7 +663,7 @@ async def list_project_media(
             .where(
                 Content.project_id == project.id,
                 Content.tenant_id == user.tenant_id,
-                Content.kind.in_(sorted({"video", "audio"})),
+                Content.kind.in_(sorted({"video", "audio", "image"})),
             )
             .order_by(Content.created_at.desc())
         )

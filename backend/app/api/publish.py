@@ -1,13 +1,15 @@
 import uuid
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
+from arq.connections import ArqRedis
 from fastapi import APIRouter, Depends, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.projects import MediaJobOut, _enqueue_media_job, _media_job_out
 from app.db import get_session
 from app.errors import AppError
 from app.models.profile import Profile
@@ -27,7 +29,9 @@ from app.publish.registry import (
     spec_for,
 )
 from app.publish.state import InvalidTransition
+from app.queue import get_queue
 from app.services.audit import record, record_best_effort
+from app.services.media import create_media_job
 from app.services.precheck import run_precheck
 from app.services.publish import (
     ContentChanged,
@@ -41,6 +45,7 @@ from app.services.publish import (
     reopen,
     reschedule,
 )
+from app.skills.registry import SkillRegistry, get_registry
 from app.storage import StorageBackend, get_storage
 
 router = APIRouter(prefix="/publish", tags=["publish"])
@@ -104,6 +109,14 @@ class WechatDraftIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     theme_id: uuid.UUID | None = None
+
+
+class CoverIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    style: str = Field(default="杂志简约", max_length=60)
+    ratio: Literal["wechat_cover", "xhs_first", "video_cover"] = "wechat_cover"
+    subtitle: str | None = Field(default=None, max_length=80)
 
 
 class JobOut(BaseModel):
@@ -924,3 +937,65 @@ async def create_wechat_draft(
     )
     await session.refresh(job)
     return _out(job, content.kind)
+
+
+@router.post("/jobs/{job_id}/cover", response_model=MediaJobOut, status_code=202)
+async def create_job_cover(
+    job_id: str,
+    payload: CoverIn,
+    request: Request,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+    registry: SkillRegistry = Depends(get_registry),  # noqa: B008
+    queue: ArqRedis | None = Depends(get_queue),  # noqa: B008
+) -> MediaJobOut:
+    """为发布任务关联内容生成 AI 封面，成功后回链到内容当前版本。"""
+    job = await _owned_job(session, job_id, user)
+    if job.content_id is None:
+        raise AppError("content_missing", "发布任务未关联内容", 400)
+    content = (
+        await session.execute(
+            select(Content).where(
+                Content.id == job.content_id, Content.tenant_id == user.tenant_id
+            )
+        )
+    ).scalar_one_or_none()
+    if content is None:
+        raise AppError("not_found", "内容不存在", 404)
+    project = (
+        await session.execute(
+            select(Project).where(
+                Project.id == content.project_id, Project.tenant_id == user.tenant_id
+            )
+        )
+    ).scalar_one_or_none()
+    if project is None:
+        raise AppError("not_found", "项目不存在", 404)
+
+    media_job = await create_media_job(
+        session=session,
+        registry=registry,
+        tenant_id=user.tenant_id,
+        project=project,
+        skill_id="cover-image",
+        payload={
+            "title": content.title,
+            "subtitle": payload.subtitle,
+            "style": payload.style,
+            "ratio": payload.ratio,
+            "link_content_id": str(job.content_id),
+        },
+        created_by=user.id,
+    )
+    await _enqueue_media_job(queue, session, media_job)
+    await record_best_effort(
+        session,
+        tenant_id=user.tenant_id,
+        action="media.create",
+        actor=user,
+        resource_type="media_job",
+        resource_id=str(media_job.id),
+        detail={"job_id": str(job.id), "content_id": str(job.content_id)},
+        request=request,
+    )
+    return _media_job_out(media_job)

@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
 import jsonschema
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -25,8 +26,8 @@ from app.storage import StorageBackend
 
 logger = logging.getLogger(__name__)
 
-MEDIA_SKILLS = {"short-video", "tts-voiceover"}
-MEDIA_KINDS = {"video", "audio"}
+MEDIA_SKILLS = {"short-video", "tts-voiceover", "cover-image"}
+MEDIA_KINDS = {"video", "audio", "image"}
 FILE_KINDS = {"video", "audio", "image", "subtitles", "text"}
 ALLOWED_SUFFIXES = {".mp4", ".mp3", ".png", ".jpg", ".jpeg", ".webp", ".srt", ".txt"}
 
@@ -41,6 +42,13 @@ _INPUT_KEYS = {
         "instructions",
     ),
     "tts-voiceover": ("text", "title", "voice_name", "rate", "instructions"),
+    "cover-image": ("title", "subtitle", "style", "ratio"),
+}
+
+_REQUIRED_INPUT = {
+    "short-video": ("topic", "请填写视频主题"),
+    "tts-voiceover": ("text", "请填写口播稿"),
+    "cover-image": ("title", "请填写封面标题"),
 }
 
 
@@ -51,9 +59,8 @@ def build_inputs(skill_id: str, payload: dict) -> dict:
         for key in keys
         if key in payload and payload[key] is not None
     }
-    required = "topic" if skill_id == "short-video" else "text"
-    if not str(inputs.get(required, "")).strip():
-        message = "请填写视频主题" if required == "topic" else "请填写口播稿"
+    required, message = _REQUIRED_INPUT.get(skill_id, ("", ""))
+    if required and not str(inputs.get(required, "")).strip():
         raise AppError("skill_inputs_invalid", message, 422)
     return inputs
 
@@ -194,7 +201,7 @@ async def generate_media(
 
     kind = str(data.get("kind") or "")
     if kind not in MEDIA_KINDS:
-        kind = "video" if skill_id == "short-video" else "audio"
+        kind = {"short-video": "video", "cover-image": "image"}.get(skill_id, "audio")
     title = str(data.get("title") or project_title or "").strip()[:300]
     body = str(data.get("narration") or data.get("text") or "")
     audio = data.get("audio") if isinstance(data.get("audio"), dict) else {}
@@ -214,7 +221,10 @@ async def generate_media(
     record = Content(
         tenant_id=tenant_id,
         project_id=project_id,
-        platform=str(payload.get("platform") or "douyin"),
+        platform=str(
+            payload.get("platform")
+            or ("wechat" if skill_id == "cover-image" else "douyin")
+        ),
         kind=kind,
         title=title,
         current_version=1,
@@ -319,6 +329,46 @@ def _tts_fallback(job: MediaJob, project: Project, payload: dict) -> dict | None
     }
 
 
+async def _link_cover_to_content(
+    session: AsyncSession, job: MediaJob, payload: dict, version: ContentVersion
+) -> None:
+    """cover-image 成功后把封面相对路径回链到关联内容当前版本的 meta["cover"]。
+
+    关联内容/版本缺失或 ID 不合法时仅记录日志，不让媒体任务失败。
+    """
+    if job.skill_id != "cover-image":
+        return
+    raw = payload.get("link_content_id")
+    if not raw:
+        return
+    try:
+        link_id = uuid.UUID(str(raw))
+    except (ValueError, TypeError):
+        logger.warning("封面回链内容 ID 不合法 job=%s value=%r", job.id, raw)
+        return
+    content = await session.get(Content, link_id)
+    if content is None or content.tenant_id != job.tenant_id:
+        logger.info("封面回链内容不存在 job=%s content_id=%s", job.id, link_id)
+        return
+    linked = (
+        await session.execute(
+            select(ContentVersion).where(
+                ContentVersion.content_id == content.id,
+                ContentVersion.version == content.current_version,
+                ContentVersion.tenant_id == job.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if linked is None:
+        logger.info("封面回链版本不存在 job=%s content_id=%s", job.id, link_id)
+        return
+    source_meta = version.meta if isinstance(version.meta, dict) else {}
+    cover = source_meta.get("cover") or f"media/{version.skill_run_id}/cover.png"
+    linked_meta = dict(linked.meta) if isinstance(linked.meta, dict) else {}
+    linked_meta["cover"] = cover
+    linked.meta = linked_meta
+
+
 async def run_media_job(
     *,
     session: AsyncSession,
@@ -406,6 +456,7 @@ async def run_media_job(
             )
         return failed
 
+    await _link_cover_to_content(session, job, payload, version)
     job.status = "succeeded"
     job.content_id = content.id
     job.skill_run_id = version.skill_run_id
