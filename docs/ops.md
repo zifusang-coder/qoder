@@ -243,7 +243,31 @@ make docker-down    # 停止容器，保留 pgdata 与 outputs 卷
 - **指标**：`GET /metrics` 输出 Prometheus 文本格式，含 `newmedia_http_requests_total{method,path,status}` 与 `newmedia_run_failures_total{kind,code}`；`path` 为路由模板，基数有界。启用时设置 `METRICS_TOKEN`，请求带 `Authorization: Bearer <token>` 或 `X-Metrics-Token`。
 - **失败告警**：每次运行终态失败（Agent/团队/工作流/媒体）累加计数；配置 `ALERT_WEBHOOK_URL` 后尽力投递 JSON（3 秒超时，失败只记日志）。告警体只含应用名、事件、类型、资源 ID、租户 ID 与错误码，不含提示词、消息正文或凭据。
 - **健康检查**：`GET /health`；compose 中 api 用该端点，worker 用 `arq --check`，web 用 nginx `location = /healthz`。
-- **热点雷达**：worker 每 20 分钟执行一次 `trend-refresh`（分钟 0/20/40），抓取公开热榜；单个来源失败只记日志并跳过、不影响其他来源，任务整体异常时回滚该次会话。热榜属外部公开数据，健康检查不依赖它。若通知中心处于饱和态，铃铛的选题计数可能为 0，以「选题」页为准。
+- **热点雷达**：worker 每 20 分钟执行一次 `trend-refresh`（分钟 0/20/40），抓取公开热榜；单个来源失败只记日志并跳过、不影响其他来源，任务整体异常时回滚该次会话。热榜属外部公开数据，健康检查不依赖它。若通知中心处于饱和态，铃铛的选题计数可能为 0，以「选题」页为准。来源级稳定性（Cookie、健康度、聚合源）见 10.1。
+
+### 10.1 热榜来源稳定性
+
+官方三源抓取内置多端点容灾：微博先走主端点、失败后换 m.weibo.cn 移动端点；知乎先走 v3、失败后换 api.zhihu.com 旧版端点；头条单端点。每个来源携带各自的 UA / Referer / Accept-Language 请求头，失败时最多做 2 次指数退避重试。迁移 `9254f02b291f` 创建 `trend_source_health` 表记录每来源的 `last_success_at` / `consecutive_failures` / `last_status` / `last_error_code` / `recovered_at`；升级现有库执行 `make migrate`。
+
+**降级/失败/恢复语义**（由连续失败次数推导）：
+
+- 0 次 → `normal`（正常）；1–2 次 → `degraded`（降级）；≥3 次 → `failed`（失败），同时触发通知中心 `trend_source` 类 error 项「热榜来源持续失败」（详情如「微博 · 连续失败 3 次」，链接到选题页）。
+- 任一次抓取成功即清零失败计数并写 `recovered_at`；处于失败态的来源在 24 小时窗口内恢复时，通知中心追加 `trend_source` 类 info 项「热榜来源已恢复」。恢复后两种状态互斥，不会同时出现。
+
+**健康度 API 与前端徽标**：`GET /api/trends/sources`（viewer 及以上）返回每个来源的 `platform` / `status`（`normal|degraded|failed|unknown`）/ `consecutive_failures` / `last_success_at` / `last_error_code`；尚未采集过的来源为 `unknown`。「选题」页顶部为每个来源渲染健康徽标：正常 / 降级 / 失败 / 未采集，无需手工排查即可看到哪一源挂了。
+
+**可选环境变量**（全部默认为空，留空时行为与此前版本完全一致；生产编排已在 `docker-compose.yml` 的 `x-app-env` 中透传，从 `.env` 读取，本地开发同样写入 `.env`）：
+
+| 变量 | 作用 | 默认 |
+| --- | --- | --- |
+| `TRENDS_WEIBO_COOKIE` | 微博请求 Cookie，遇到 403/风控拒绝时注入请求头恢复抓取 | 空 |
+| `TRENDS_ZHIHU_COOKIE` | 知乎请求 Cookie，作用同上 | 空 |
+| `TRENDS_AGGREGATOR_URL` | 聚合热榜源（如 RSSHub）地址，配置后启用第四个「聚合源」 | 空 |
+| `TRENDS_AGGREGATOR_TOKEN` | 聚合源 Bearer token（聚合源需要鉴权时才设） | 空 |
+
+**聚合源**：设置 `TRENDS_AGGREGATOR_URL` 后，热榜抓取会在三源之外追加一个单端点的 `aggregator` 来源（可选 Bearer token 鉴权），趋势列表与来源健康徽标会多出一行「聚合源」，失败/恢复语义与官方源相同。默认关闭——URL 留空时不发起任何聚合请求、徽标不出现该行，零行为变化。
+
+> **安全提醒**：`TRENDS_WEIBO_COOKIE` / `TRENDS_ZHIHU_COOKIE` 是登录凭据，绝不能写入日志、错误码或任何接口输出（实现已保证：日志与错误码只含状态码与来源名，不含 Cookie 值）。运维排查时也不要外传——不要把 Cookie 粘贴到工单、聊天或截图中；怀疑泄露时立即在对应平台退出该会话并更换。
 
 ## 11. 测试与验收
 
