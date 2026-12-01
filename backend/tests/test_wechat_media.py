@@ -158,6 +158,7 @@ async def test_replace_body_images_rejects_numeric_ip_encodings():
         "http://2130706433/x.png",
         "http://0x7f000001/x.png",
         "http://127.000.000.001/x.png",
+        "http://0x7f.0x0.0x0.0x1/x.png",
     ]
     for url in blocked_urls:
         assert _remote_source_blocked(url), url
