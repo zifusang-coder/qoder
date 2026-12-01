@@ -344,6 +344,7 @@ async def test_trend_source_failure_notification(db_session):
     items = [item for item in feed["items"] if item["kind"] == "trend_source"]
     assert len(items) == 1
     item = items[0]
+    assert item["source"] == "trends"
     assert item["severity"] == "error"
     assert item["title"] == "热榜来源持续失败"
     assert item["detail"] == "微博 · 连续失败 3 次"

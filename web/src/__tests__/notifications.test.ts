@@ -77,6 +77,7 @@ describe("labels and tones", () => {
     expect(sourceLabel("publish")).toBe("发布");
     expect(sourceLabel("media")).toBe("媒体");
     expect(sourceLabel("topic")).toBe("选题建议");
+    expect(sourceLabel("trends")).toBe("热榜");
     expect(sourceLabel("mystery")).toBe("mystery");
   });
 

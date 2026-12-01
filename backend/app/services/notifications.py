@@ -414,7 +414,7 @@ async def _trend_source_items(session: AsyncSession) -> list[dict]:
             items.append(
                 _item(
                     kind="trend_source",
-                    source="topic",
+                    source="trends",
                     severity="error",
                     title="热榜来源持续失败",
                     detail=f"{label} · 连续失败 {row.consecutive_failures} 次",
@@ -430,7 +430,7 @@ async def _trend_source_items(session: AsyncSession) -> list[dict]:
             items.append(
                 _item(
                     kind="trend_source",
-                    source="topic",
+                    source="trends",
                     severity="info",
                     title="热榜来源已恢复",
                     detail=f"{label} · 已恢复抓取",

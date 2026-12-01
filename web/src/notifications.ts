@@ -37,6 +37,7 @@ const SOURCE_LABELS: Record<string, string> = {
   media: "媒体",
   topic: "选题建议",
   metrics: "数据回收",
+  trends: "热榜",
 };
 
 const KIND_LABELS: Record<NotificationKind, string> = {
