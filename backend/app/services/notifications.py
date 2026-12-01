@@ -11,9 +11,10 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.agent import AgentApproval, AgentRun
+from app.models.analytics import AnalyticsUnmatchedArticle
 from app.models.media import MediaJob
 from app.models.project import Content
-from app.models.publish import PublishJob
+from app.models.publish import PlatformAccount, PublishJob
 from app.models.topic import TopicIdea
 from app.models.workflow import WorkflowApproval, WorkflowRun
 
@@ -25,7 +26,7 @@ ITEM_LIMIT = 30
 TOPIC_FEED_LIMIT = 3
 DETAIL_CHARS = 80
 
-KINDS = ("approval", "review", "failure", "topic")
+KINDS = ("approval", "review", "failure", "topic", "metrics_unmatched")
 
 
 def _excerpt(text: str, limit: int = DETAIL_CHARS) -> str:
@@ -332,6 +333,61 @@ async def _topic_items(session: AsyncSession, tenant_id: str) -> list[dict]:
     ]
 
 
+async def _unmatched_metrics_items(session: AsyncSession, tenant_id: str) -> list[dict]:
+    rows = (
+        await session.execute(
+            select(AnalyticsUnmatchedArticle)
+            .where(
+                AnalyticsUnmatchedArticle.tenant_id == tenant_id,
+                AnalyticsUnmatchedArticle.resolved_at.is_(None),
+            )
+            .order_by(AnalyticsUnmatchedArticle.published_at.desc())
+            .limit(min(ITEM_LIMIT, 5))
+        )
+    ).scalars().all()
+    return [
+        _item(
+            kind="metrics_unmatched",
+            source="metrics",
+            severity="info",
+            title="公众号数据未匹配文章",
+            detail=_excerpt(row.title),
+            href="/analytics",
+            ref=row.id,
+            at=row.created_at,
+        )
+        for row in rows
+    ]
+
+
+async def _metrics_disabled_items(session: AsyncSession, tenant_id: str) -> list[dict]:
+    rows = (
+        await session.execute(
+            select(PlatformAccount).where(
+                PlatformAccount.tenant_id == tenant_id,
+                PlatformAccount.platform == "wechat",
+                PlatformAccount.status == "active",
+            )
+            .limit(ITEM_LIMIT)
+        )
+    ).scalars().all()
+    return [
+        _item(
+            kind="failure",
+            source="metrics",
+            severity="error",
+            title="公众号数据回收已停用",
+            detail=f"{account.name} · 权限不足，请在账号设置重测",
+            href="/accounts",
+            ref=account.id,
+            at=account.updated_at,
+        )
+        for account in rows
+        if isinstance(account.meta, dict)
+        and account.meta.get("metrics_capability") == "unavailable"
+    ]
+
+
 async def collect_notifications(
     session: AsyncSession, tenant_id: str
 ) -> dict[str, Any]:
@@ -341,6 +397,8 @@ async def collect_notifications(
     items.extend(await _review_items(session, tenant_id))
     items.extend(await _failure_items(session, tenant_id))
     items.extend(await _topic_items(session, tenant_id))
+    items.extend(await _unmatched_metrics_items(session, tenant_id))
+    items.extend(await _metrics_disabled_items(session, tenant_id))
     items.sort(key=_sort_key, reverse=True)
     items = items[:ITEM_LIMIT]
     counts = {kind: 0 for kind in KINDS}

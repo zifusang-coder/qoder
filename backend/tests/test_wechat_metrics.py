@@ -434,6 +434,65 @@ async def test_unmatched_assign_cross_tenant_404(client, db_session):
     ).scalars().first() is None
 
 
+async def _wechat_account(db_session, *, meta=None):
+    from app.models.publish import PlatformAccount
+
+    account = PlatformAccount(
+        tenant_id=DEFAULT_TENANT_ID,
+        platform="wechat",
+        name="探测号",
+        credential_enc=encrypt_secret(json.dumps({"app_id": "a", "app_secret": "s"})),
+        status="active",
+        meta=meta if meta is not None else {},
+    )
+    db_session.add(account)
+    await db_session.commit()
+    return account
+
+
+@respx.mock
+async def test_metrics_test_marks_available(client, db_session):
+    account = await _wechat_account(db_session, meta={"metrics_capability": "unavailable"})
+    respx.post(TOKEN_URL).mock(return_value=Response(200, json={"access_token": "T0"}))
+    respx.get(SUMMARY_URL).mock(return_value=Response(200, json={"list": []}))
+    resp = await client.post(f"/api/accounts/{account.id}/metrics-test")
+    assert resp.status_code == 200
+    assert resp.json() == {"capability": "available", "ok": True}
+    await db_session.refresh(account)
+    assert account.meta["metrics_capability"] == "available"
+
+
+@respx.mock
+async def test_metrics_test_denied(client, db_session):
+    account = await _wechat_account(db_session)
+    respx.post(TOKEN_URL).mock(return_value=Response(200, json={"access_token": "T0"}))
+    respx.get(SUMMARY_URL).mock(
+        return_value=Response(200, json={"errcode": 61023, "errmsg": "x"})
+    )
+    resp = await client.post(f"/api/accounts/{account.id}/metrics-test")
+    assert resp.status_code == 200
+    assert resp.json() == {"capability": "unavailable", "ok": False}
+    await db_session.refresh(account)
+    assert account.meta["metrics_capability"] == "unavailable"
+
+
+async def test_metrics_test_only_wechat(client, db_session):
+    from app.models.publish import PlatformAccount
+
+    account = PlatformAccount(
+        tenant_id=DEFAULT_TENANT_ID,
+        platform="zhihu",
+        name="知乎号",
+        credential_enc=encrypt_secret("{}"),
+        status="active",
+        meta={},
+    )
+    db_session.add(account)
+    await db_session.commit()
+    resp = await client.post(f"/api/accounts/{account.id}/metrics-test")
+    assert resp.status_code == 409
+
+
 async def test_unmatched_permissions(client, db_session):
     viewer = User(
         id=uuid.uuid4(),

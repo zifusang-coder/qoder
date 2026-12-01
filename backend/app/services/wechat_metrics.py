@@ -167,9 +167,11 @@ def _to_int(value) -> int:
 
 
 def _mark_unavailable(session: AsyncSession, account) -> None:
-    meta = account.meta if isinstance(account.meta, dict) else {}
+    # 先拷贝再改键：在加载出的 dict 上原位改键，committed_state 持同一对象，
+    # flush 的相等比较会判定“未变更”而不发 UPDATE，停用标记就落不了库
+    meta = dict(account.meta) if isinstance(account.meta, dict) else {}
     meta["metrics_capability"] = "unavailable"
-    account.meta = dict(meta)
+    account.meta = meta
 
 
 async def _match_content(session: AsyncSession, tenant_id: str, title: str):

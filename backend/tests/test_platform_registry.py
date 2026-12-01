@@ -93,6 +93,7 @@ META_FIELDS = {
         "thumb_media_id",
         "need_open_comment",
         "only_fans_can_comment",
+        "metrics_capability",
     ),
     "toutiao": ("author",),
 }

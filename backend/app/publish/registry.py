@@ -65,6 +65,7 @@ _SPECS: dict[str, PlatformSpec] = {
             "thumb_media_id",
             "need_open_comment",
             "only_fans_can_comment",
+            "metrics_capability",
         ),
         note="使用公众号草稿接口，发布前需配置封面素材 ID",
     ),

@@ -1,5 +1,6 @@
 import json
 import uuid
+from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from cryptography.fernet import InvalidToken
@@ -27,7 +28,7 @@ from app.publish.registry import (
     spec_for,
 )
 from app.security import decrypt_secret, encrypt_secret
-from app.services.audit import record
+from app.services.audit import record, record_best_effort
 
 router = APIRouter(prefix="/accounts", tags=["accounts"])
 
@@ -63,6 +64,15 @@ def _clean_meta(platform: str, meta: dict) -> dict:
                     f"{MAX_THUMB_MEDIA_ID}"
                 )
             cleaned[key] = thumb
+        elif key == "metrics_capability":
+            if (
+                not isinstance(value, str)
+                or value not in ("", "available", "unavailable")
+            ):
+                raise ValueError(
+                    "meta 字段 metrics_capability 只能为 available/unavailable/空"
+                )
+            cleaned[key] = value
         else:
             if (
                 isinstance(value, bool)
@@ -441,3 +451,63 @@ async def purge_account(
     await session.delete(account)
     await session.commit()
     return Response(status_code=204)
+
+
+class MetricsTestOut(BaseModel):
+    capability: str
+    ok: bool
+
+
+@router.post("/{account_id}/metrics-test", response_model=MetricsTestOut)
+async def metrics_test(
+    account_id: str,
+    request: Request,
+    user: User = Depends(admin_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> MetricsTestOut:
+    """探测公众号数据接口可用性：权限拒绝标记停用，非权限失败不改写能力。"""
+    account = await _owned_account(session, account_id, user)
+    if account.platform != "wechat":
+        raise AppError("metrics_test_unsupported", "仅公众号支持数据接口探测", 409)
+
+    import httpx
+
+    from app.publish.credentials import load_credential
+    from app.services.wechat_metrics import (
+        METRIC_DENIED_CODES,
+        WechatMetricsError,
+        fetch_article_summary,
+        stable_access_token,
+    )
+
+    yesterday = datetime.now(UTC).date() - timedelta(days=1)
+    iso = yesterday.isoformat()
+    try:
+        creds = load_credential(account, ("app_id", "app_secret"), label="公众号")
+        async with httpx.AsyncClient() as client:
+            token = await stable_access_token(client, creds)
+            await fetch_article_summary(client, token, iso, iso)
+    except WechatMetricsError as exc:
+        ok = False
+        capability = "unavailable" if exc.errcode in METRIC_DENIED_CODES else "available"
+        if capability == "available":
+            raise AppError("metrics_test_failed", "数据接口探测失败，请稍后重试", 502) from None
+    else:
+        ok, capability = True, "available"
+    # 先拷贝再改键再整体重赋值：直接在加载出的 dict 上改键，
+    # committed_state 持同一对象，相等比较会判定“未变更”而不发 UPDATE
+    meta = dict(account.meta) if isinstance(account.meta, dict) else {}
+    meta["metrics_capability"] = capability
+    account.meta = meta
+    await session.commit()
+    await record_best_effort(
+        session,
+        tenant_id=user.tenant_id,
+        action="account.metrics_test",
+        actor=user,
+        resource_type="account",
+        resource_id=str(account.id),
+        detail={"capability": capability},
+        request=request,
+    )
+    return MetricsTestOut(capability=capability, ok=ok)

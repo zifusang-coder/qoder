@@ -1,6 +1,6 @@
 import json
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -142,6 +142,7 @@ async def test_notifications_aggregate_attention_items(client, db_session):
         "review": 1,
         "failure": 2,
         "topic": 0,
+        "metrics_unmatched": 0,
     }
     by_id = {item["id"]: item for item in items}
 
@@ -180,7 +181,13 @@ async def test_notifications_ignore_other_tenants(client, db_session, tenant_fac
     assert resp.status_code == 200
     payload = resp.json()
     assert payload["items"] == []
-    assert payload["counts"] == {"approval": 0, "review": 0, "failure": 0, "topic": 0}
+    assert payload["counts"] == {
+        "approval": 0,
+        "review": 0,
+        "failure": 0,
+        "topic": 0,
+        "metrics_unmatched": 0,
+    }
 
 
 async def test_notifications_ignore_stale_failures(client, db_session):
@@ -286,3 +293,38 @@ async def test_suggested_topics_ignore_other_tenants_and_stale(
     assert f"topic:{other.id}" not in ids
     assert f"topic:{stale.id}" not in ids
     assert payload["counts"]["topic"] == 0
+
+
+async def test_notifications_include_unmatched_and_disabled(db_session):
+    from app.models.analytics import AnalyticsUnmatchedArticle
+    from app.models.publish import PlatformAccount
+    from app.services.notifications import collect_notifications
+
+    db_session.add(
+        AnalyticsUnmatchedArticle(
+            tenant_id=DEFAULT_TENANT_ID,
+            platform="wechat",
+            title="未匹配通知文",
+            published_at=date(2026, 11, 25),
+            metrics={"daily": {}, "totals": {}},
+        )
+    )
+    db_session.add(
+        PlatformAccount(
+            tenant_id=DEFAULT_TENANT_ID,
+            platform="wechat",
+            name="停用号",
+            credential_enc="",
+            status="active",
+            meta={"metrics_capability": "unavailable"},
+        )
+    )
+    await db_session.commit()
+    feed = await collect_notifications(db_session, DEFAULT_TENANT_ID)
+    kinds = {item["kind"] for item in feed["items"]}
+    assert "metrics_unmatched" in kinds
+    assert any(
+        item["kind"] == "failure" and item["source"] == "metrics"
+        for item in feed["items"]
+    )
+    assert feed["counts"]["metrics_unmatched"] >= 1
