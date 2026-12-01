@@ -1084,3 +1084,42 @@ async def test_import_and_preview_permissions_and_isolation(client, db_session):
         )
         assert missing.status_code == 404, missing.text
     assert await _snapshot_count(db_session) == 0
+
+
+async def test_unmatched_article_tenant_isolation(db_session):
+    import uuid as uuid_mod
+
+    from sqlalchemy import select
+
+    from app.models.analytics import AnalyticsUnmatchedArticle
+    from app.models.base import DEFAULT_TENANT_ID
+
+    other = str(uuid_mod.uuid4())
+    db_session.add(
+        AnalyticsUnmatchedArticle(
+            tenant_id=DEFAULT_TENANT_ID,
+            platform="wechat",
+            title="未匹配标题",
+            published_at=date(2026, 11, 25),
+            metrics={"views": 10},
+        )
+    )
+    db_session.add(
+        AnalyticsUnmatchedArticle(
+            tenant_id=other,
+            platform="wechat",
+            title="未匹配标题",
+            published_at=date(2026, 11, 25),
+            metrics={},
+        )
+    )
+    await db_session.commit()
+    rows = (
+        await db_session.execute(
+            select(AnalyticsUnmatchedArticle).where(
+                AnalyticsUnmatchedArticle.tenant_id == DEFAULT_TENANT_ID
+            )
+        )
+    ).scalars().all()
+    assert len(rows) == 1
+    assert rows[0].metrics == {"views": 10}

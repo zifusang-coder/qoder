@@ -1,10 +1,11 @@
 import uuid
-from datetime import date
+from datetime import date, datetime
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
     Date,
+    DateTime,
     ForeignKey,
     Index,
     String,
@@ -72,3 +73,31 @@ class AnalyticsImportProfile(TenantScoped):
     platform: Mapped[str] = mapped_column(String(32))
     mappings: Mapped[dict] = mapped_column(JSONType, default=dict)
     is_default: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class AnalyticsUnmatchedArticle(TenantScoped):
+    __tablename__ = "analytics_unmatched_articles"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "platform",
+            "title",
+            "published_at",
+            name="uq_analytics_unmatched_article",
+        ),
+    )
+
+    platform: Mapped[str] = mapped_column(String(32))
+    title: Mapped[str] = mapped_column(String(300))
+    published_at: Mapped[date] = mapped_column(Date)
+    metrics: Mapped[dict] = mapped_column(JSONType, default=dict)
+    account_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), nullable=True
+    )
+    resolved_content_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True), nullable=True
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    resolved_by: Mapped[str] = mapped_column(String(255), default="")
