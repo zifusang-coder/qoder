@@ -139,8 +139,8 @@ export const FALLBACK_PLATFORMS: PlatformSpec[] = [
       article: "manual_export",
     },
     credential_fields: [],
-    meta_fields: [],
-    note: "导出素材包后手动发布",
+    meta_fields: ["browser_enabled", "session_expires_at"],
+    note: "笔记经浏览器机器人扫码登录后自动发布",
   },
   {
     key: "zhihu",
@@ -160,8 +160,8 @@ export const FALLBACK_PLATFORMS: PlatformSpec[] = [
       note: "manual_export",
     },
     credential_fields: [],
-    meta_fields: [],
-    note: "导出素材包后手动发布",
+    meta_fields: ["browser_enabled", "session_expires_at"],
+    note: "视频经浏览器机器人扫码登录后自动发布",
   },
   {
     key: "channels",
@@ -172,8 +172,8 @@ export const FALLBACK_PLATFORMS: PlatformSpec[] = [
       article: "manual_export",
     },
     credential_fields: [],
-    meta_fields: [],
-    note: "导出素材包后手动发布",
+    meta_fields: ["browser_enabled", "session_expires_at"],
+    note: "视频经浏览器机器人扫码登录后自动发布",
   },
   {
     key: "baijiahao",
@@ -205,8 +205,8 @@ export const FALLBACK_PLATFORMS: PlatformSpec[] = [
     capability: "pending",
     content_capabilities: { video: "pending" },
     credential_fields: [],
-    meta_fields: [],
-    note: "暂无官方发布接口，可先保存账号",
+    meta_fields: ["browser_enabled", "session_expires_at"],
+    note: "视频经浏览器机器人扫码登录后自动发布",
   },
 ];
 
