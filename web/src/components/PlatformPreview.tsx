@@ -1,10 +1,11 @@
 import DOMPurify from "dompurify";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { fetchBlob } from "../client";
+import { api, fetchBlob } from "../client";
 import { previewApiPath } from "../media";
 import { clipboardWriteSupported, previewStyle, previewTitle } from "../preview";
 import { platformLabel } from "../types";
 import { markdownToWechat } from "../wechat";
+import { BUILTIN_THEMES, type PartialThemeTokens } from "../wechatThemes";
 
 interface Props {
   platform: string;
@@ -15,6 +16,12 @@ interface Props {
   projectId: string;
   accountName: string | null;
   body?: string;
+}
+
+interface CustomWechatTheme {
+  id: string;
+  name: string;
+  tokens: Record<string, string>;
 }
 
 // Same element whitelist as the C1 wechat sanitizer, plus the styled root
@@ -122,14 +129,41 @@ export default function PlatformPreview({
   >("");
   const [showSource, setShowSource] = useState(false);
   const sourceRef = useRef<HTMLTextAreaElement>(null);
+  const [themeKey, setThemeKey] = useState("builtin:default");
+  const [customThemes, setCustomThemes] = useState<CustomWechatTheme[]>([]);
+
+  useEffect(() => {
+    if (platform !== "wechat") return;
+    let active = true;
+    // 401/403 等失败场景回落为空列表：仅影响主题选项，不打断预览。
+    api<CustomWechatTheme[]>("/wechat-themes")
+      .then((themes) => {
+        if (active) setCustomThemes(themes ?? []);
+      })
+      .catch(() => {
+        if (active) setCustomThemes([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [platform]);
+
   const canWriteHtml = clipboardWriteSupported({
     isSecureContext: typeof window !== "undefined" && window.isSecureContext,
     clipboard: typeof navigator !== "undefined" ? navigator.clipboard : null,
     hasClipboardItem: typeof ClipboardItem !== "undefined",
   });
+  const activeTokens = useMemo<PartialThemeTokens | undefined>(() => {
+    if (themeKey.startsWith("custom:")) {
+      const found = customThemes.find((t) => `custom:${t.id}` === themeKey);
+      return found ? (found.tokens as PartialThemeTokens) : undefined;
+    }
+    return BUILTIN_THEMES.find((t) => `builtin:${t.key}` === themeKey)?.tokens;
+  }, [themeKey, customThemes]);
   const wechatHtml = useMemo(
-    () => (platform === "wechat" && body ? markdownToWechat(body) : ""),
-    [platform, body],
+    () =>
+      platform === "wechat" && body ? markdownToWechat(body, activeTokens) : "",
+    [platform, body, activeTokens],
   );
   // R27: sanitize again immediately before each sink, even though C1 already did.
   const safeHtml = useMemo(
@@ -285,6 +319,29 @@ export default function PlatformPreview({
             >
               {showSource ? "隐藏 HTML 源码" : "显示 HTML 源码"}
             </button>
+            <label className="flex items-center gap-1 text-xs text-ink-500">
+              排版主题
+              <select
+                className="rounded-lg border border-line bg-white px-2 py-1 text-xs text-ink-700"
+                aria-label="排版主题"
+                value={themeKey}
+                onChange={(event) => setThemeKey(event.target.value)}
+              >
+                {BUILTIN_THEMES.map((theme) => (
+                  <option
+                    key={`builtin:${theme.key}`}
+                    value={`builtin:${theme.key}`}
+                  >
+                    {theme.name}
+                  </option>
+                ))}
+                {customThemes.map((theme) => (
+                  <option key={`custom:${theme.id}`} value={`custom:${theme.id}`}>
+                    {theme.name}
+                  </option>
+                ))}
+              </select>
+            </label>
             {copyState === "copied" && (
               <span className="text-xs text-brand-600">已复制</span>
             )}

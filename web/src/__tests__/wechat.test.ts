@@ -67,3 +67,25 @@ describe("wechat html", () => {
     expect(clean).toContain('href="https://example.com"');
   });
 });
+
+describe("markdownToWechat with theme", () => {
+  it("applies theme tokens to paragraph styles", () => {
+    const html = markdownToWechat("# 标题\n\n正文", {
+      fontSize: "17px",
+      lineHeight: "2",
+      color: "#0f172a",
+      headingColor: "#0f172a",
+      blockquoteBg: "#eef2ff",
+      codeBg: "#e2e8f0",
+      imageRadius: "12px",
+      sectionPadding: "",
+    });
+    expect(html).toContain("font-size:17px");
+    expect(html).toContain("line-height:2");
+    expect(html).toContain("color:#0f172a");
+  });
+
+  it("keeps default output identical when no theme is given", () => {
+    expect(markdownToWechat("正文")).toBe(markdownToWechat("正文", undefined));
+  });
+});
