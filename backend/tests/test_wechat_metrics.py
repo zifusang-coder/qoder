@@ -259,7 +259,32 @@ async def test_refresh_unmatched_and_dedup(db_session):
     )
     respx.get(TOTAL_URL).mock(
         return_value=Response(
-            200, json={"list": [{"title": "不存在的文章", "int_page_read_user": 99}]}
+            200,
+            json={
+                "list": [
+                    {
+                        "ref_date": "2026-11-25",
+                        "msgid": "10000",
+                        "title": "不存在的文章",
+                        "details": [  # 真实 getarticletotal：累计值嵌套在 details[]
+                            {
+                                "stat_date": "2026-11-24",
+                                "int_page_read_user": 11,
+                                "like_user": 1,
+                                "share_user": 1,
+                                "add_to_fav_user": 1,
+                            },
+                            {
+                                "stat_date": "2026-11-25",
+                                "int_page_read_user": 99,
+                                "like_user": 2,
+                                "share_user": 3,
+                                "add_to_fav_user": 4,
+                            },
+                        ],
+                    }
+                ]
+            },
         )
     )
     now = datetime(2026, 11, 26, tzinfo=UTC)
@@ -270,7 +295,52 @@ async def test_refresh_unmatched_and_dedup(db_session):
     rows = (await db_session.execute(select(AnalyticsUnmatchedArticle))).scalars().all()
     assert len(rows) == 1
     assert rows[0].metrics["daily"]["2026-11-25"]["views"] == 5
-    assert rows[0].metrics["totals"]["int_page_read_user"] == 99
+    # 取最晚 stat_date 的累计口径
+    assert rows[0].metrics["totals"] == {
+        "int_page_read_user": 99,
+        "like_user": 2,
+        "share_user": 3,
+        "add_to_fav_user": 4,
+    }
+
+
+@respx.mock
+async def test_refresh_totals_without_details_is_empty(db_session):
+    # details 缺失的 getarticletotal 行：totals 留空，不算错误
+    account = _account(db_session)
+    await db_session.commit()
+    respx.post(TOKEN_URL).mock(
+        return_value=Response(200, json={"access_token": "T0"})
+    )
+    respx.get(SUMMARY_URL).mock(
+        return_value=Response(
+            200,
+            json={
+                "list": [
+                    {
+                        "ref_date": "2026-11-25",
+                        "title": "无累计文章",
+                        "int_page_read_user": 5,
+                        "like_user": 0,
+                        "share_user": 0,
+                        "add_to_fav_user": 0,
+                    }
+                ]
+            },
+        )
+    )
+    respx.get(TOTAL_URL).mock(
+        return_value=Response(
+            200,
+            json={"list": [{"ref_date": "2026-11-25", "title": "无累计文章"}]},
+        )
+    )
+    await refresh_account_metrics(
+        db_session, account, now=datetime(2026, 11, 26, tzinfo=UTC), days=1
+    )
+    rows = (await db_session.execute(select(AnalyticsUnmatchedArticle))).scalars().all()
+    assert len(rows) == 1
+    assert rows[0].metrics["totals"] == {}
 
 
 @respx.mock

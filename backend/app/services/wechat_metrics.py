@@ -271,9 +271,21 @@ async def refresh_account_metrics(
             totals = []
         for row in totals:
             title = str(row.get("title") or "").strip()
-            if title in unmatched:
+            if title not in unmatched:
+                continue
+            # 真实 getarticletotal：累计值嵌套在每个 list 项的 details[]，
+            # 取 stat_date 最晚一条（累计至当日）
+            details = row.get("details")
+            if not isinstance(details, list) or not details:
+                continue  # 无 details → totals 维持空
+            latest = max(
+                (item for item in details if isinstance(item, dict)),
+                key=lambda item: str(item.get("stat_date") or ""),
+                default=None,
+            )
+            if latest is not None:
                 unmatched[title]["metrics"]["totals"] = {
-                    key: _to_int(row.get(key)) for key in WECHAT_METRIC_MAP
+                    key: _to_int(latest.get(key)) for key in WECHAT_METRIC_MAP
                 }
 
     await upsert_wechat_metrics(session, account.tenant_id, snapshot_rows)
