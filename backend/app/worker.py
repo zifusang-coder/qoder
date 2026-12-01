@@ -39,7 +39,7 @@ from app.errors import AppError
 from app.llm.gateway import LLMGateway, load_gateway_default
 from app.models.agent import AgentApproval, AgentRun
 from app.models.project import Content
-from app.models.publish import PublishJob
+from app.models.publish import PlatformAccount, PublishJob
 from app.models.tenant import Tenant
 from app.models.workflow import (
     Workflow,
@@ -61,6 +61,7 @@ from app.services.publish import (
     execute_job,
 )
 from app.services.trends import sync_trends
+from app.services.wechat_metrics import refresh_account_metrics
 from app.skills.registry import SkillRegistry, get_registry
 from app.storage import StorageBackend, get_storage
 from app.workflow import lifecycle
@@ -1284,6 +1285,45 @@ async def refresh_trends_job(
     return result
 
 
+async def refresh_metrics_job(
+    _ctx: dict | None = None,
+    *,
+    session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]] = SessionLocal,
+    now: datetime | None = None,
+) -> dict[str, dict] | None:
+    """回收公众号近 7 天数据；单账号失败只记录，不影响其他账号。"""
+    moment = now or datetime.now(UTC)
+    summary: dict[str, dict] = {}
+    async with session_factory() as session:
+        accounts = (
+            (
+                await session.execute(
+                    select(PlatformAccount).where(
+                        PlatformAccount.platform == "wechat",
+                        PlatformAccount.status == "active",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    for account in accounts:
+        async with session_factory() as session:
+            tenant = await session.get(Tenant, account.tenant_id)
+            if tenant is None or tenant.status != "active":
+                continue
+            try:
+                result = await refresh_account_metrics(session, account, now=moment)
+            except Exception:
+                logger.exception("公众号数据回收失败 account=%s", account.id)
+                await session.rollback()
+                continue
+            summary[str(account.id)] = result
+    if summary:
+        logger.info("公众号数据回收完成：%s 个账号", len(summary))
+    return summary
+
+
 class WorkerSettings:
     functions: ClassVar[list] = [
         process_media_job,
@@ -1305,6 +1345,7 @@ class WorkerSettings:
         ),
         cron(archive_audit_logs, hour=3, minute=15, job_id="audit-archive"),
         cron(refresh_trends_job, minute={0, 20, 40}, job_id="trend-refresh"),
+        cron(refresh_metrics_job, hour=22, minute=10, job_id="metrics-refresh"),
     ]
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)
     job_timeout = 600

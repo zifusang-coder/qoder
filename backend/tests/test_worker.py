@@ -34,6 +34,7 @@ from app.worker import (
     reconcile_agent_runs,
     reconcile_stale_publishing,
     reconcile_workflow_runs,
+    refresh_metrics_job,
     refresh_trends_job,
     run_agent_job,
     run_workflow_job,
@@ -876,7 +877,7 @@ def test_worker_settings_wire_cron():
         run_agent_job,
         run_workflow_job,
     ]
-    assert len(WorkerSettings.cron_jobs) == 6
+    assert len(WorkerSettings.cron_jobs) == 7
     (
         publish_cron,
         schedule_cron,
@@ -884,6 +885,7 @@ def test_worker_settings_wire_cron():
         workflow_cron,
         archive_cron,
         trends_cron,
+        metrics_cron,
     ) = WorkerSettings.cron_jobs
     assert publish_cron.job_id == "publish-due-jobs"
     assert publish_cron.coroutine is publish_due_jobs
@@ -915,6 +917,11 @@ def test_worker_settings_wire_cron():
     assert trends_cron.job_id == "trend-refresh"
     assert trends_cron.coroutine is refresh_trends_job
     assert trends_cron.minute == {0, 20, 40}
+    # 每天低峰回收公众号近 7 天数据
+    assert metrics_cron.job_id == "metrics-refresh"
+    assert metrics_cron.coroutine is refresh_metrics_job
+    assert metrics_cron.hour == 22
+    assert metrics_cron.minute == 10
     assert WorkerSettings.job_timeout == 600
 
 
@@ -1078,3 +1085,83 @@ async def test_publish_due_jobs_resolves_adapter_per_platform(worker_factory):
 
     assert executed == 2
     assert resolved == ["douyin", "wechat"]
+
+
+async def test_refresh_metrics_job_iterates_active_wechat_accounts(
+    worker_factory, monkeypatch
+):
+    from app import worker
+
+    called = []
+
+    async def fake_refresh(session, account, *, now, days=7):
+        called.append((account.tenant_id, account.status, account.platform))
+        return {"denied": False, "fetched": 0, "matched": 0, "unmatched": 0}
+
+    monkeypatch.setattr(worker, "refresh_account_metrics", fake_refresh)
+    suspended_tenant = str(uuid.uuid4())
+    async with worker_factory() as session:
+        session.add(
+            Tenant(
+                id=suspended_tenant,
+                name="停用",
+                slug="s1",
+                status="suspended",
+            )
+        )
+        for tenant, platform, status in [
+            (DEFAULT_TENANT_ID, "wechat", "active"),
+            (DEFAULT_TENANT_ID, "zhihu", "active"),
+            (DEFAULT_TENANT_ID, "wechat", "revoked"),
+            (suspended_tenant, "wechat", "active"),
+        ]:
+            session.add(
+                PlatformAccount(
+                    tenant_id=tenant,
+                    platform=platform,
+                    name=f"{platform}-{status}-{tenant[:4]}",
+                    credential_enc="",
+                    status=status,
+                    meta={},
+                )
+            )
+        await session.commit()
+
+    result = await worker.refresh_metrics_job(
+        None,
+        session_factory=worker_factory,
+    )
+    assert called == [(DEFAULT_TENANT_ID, "active", "wechat")]
+    assert result is not None and len(result) == 1
+
+
+async def test_refresh_metrics_job_isolates_failures(worker_factory, monkeypatch):
+    from app import worker
+
+    attempts = []
+
+    async def fake_refresh(session, account, *, now, days=7):
+        attempts.append(account.name)
+        if account.name == "坏号":
+            raise RuntimeError("boom")
+        return {"denied": False, "fetched": 1, "matched": 1, "unmatched": 0}
+
+    monkeypatch.setattr(worker, "refresh_account_metrics", fake_refresh)
+    async with worker_factory() as session:
+        for name in ("坏号", "好号"):
+            session.add(
+                PlatformAccount(
+                    tenant_id=DEFAULT_TENANT_ID,
+                    platform="wechat",
+                    name=name,
+                    credential_enc="",
+                    status="active",
+                    meta={},
+                )
+            )
+        await session.commit()
+    result = await worker.refresh_metrics_job(
+        None, session_factory=worker_factory
+    )
+    assert attempts == ["坏号", "好号"]
+    assert result is not None and len(result) == 1
