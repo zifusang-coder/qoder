@@ -150,6 +150,37 @@ async def test_replace_body_images_rejects_private_host():
 
 
 @respx.mock
+async def test_replace_body_images_rejects_numeric_ip_encodings():
+    # 数字型 IP 字面量变体：OS 解析器会映射到 127.0.0.1 等，必须拒绝。
+    # 127.000.000.001 连 httpx 都拒绝解析，故用正则路由断言从未发起抓取。
+    blocked_urls = [
+        "http://127.1/x.png",
+        "http://2130706433/x.png",
+        "http://0x7f000001/x.png",
+        "http://127.000.000.001/x.png",
+    ]
+    for url in blocked_urls:
+        assert _remote_source_blocked(url), url
+    html = "".join(
+        f'<p><img src="{url}" alt="i"></p>' for url in blocked_urls
+    )
+    fetch = respx.get(url__regex=r"^http://127\.1/x\.png$").mock(
+        return_value=Response(200, content=PNG, headers={"Content-Type": "image/png"})
+    )
+    upload = respx.post(MATERIAL_URL).mock(
+        return_value=Response(200, json={"media_id": "M1", "url": IMG_URL})
+    )
+    async with httpx.AsyncClient() as client:
+        new_html, failed = await replace_body_images(
+            client, "T0", FakeStorage({}), "p1", html
+        )
+    assert failed == blocked_urls
+    assert fetch.call_count == 0
+    assert upload.call_count == 0
+    assert new_html == html
+
+
+@respx.mock
 async def test_replace_body_images_rejects_non_image_content_type():
     # 公网主机返回 text/html（HTML 外泄场景）：拒绝并进 failed
     html = '<p><img src="https://cdn.example.com/page.png" alt="x"></p>'

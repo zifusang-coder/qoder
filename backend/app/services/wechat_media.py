@@ -48,6 +48,21 @@ _IMG_SRC_RE = re.compile(
 )
 
 
+_NUMERIC_HOST_RE = re.compile(r"[0-9.]+")
+_HEX_HOST_RE = re.compile(r"0x[0-9a-fA-F]+")
+_HEX_COLON_HOST_RE = re.compile(r"[0-9a-fA-F:]+")
+
+# 数字型 IP 字面量变体（127.1 / 2130706433 / 0x7f000001 / 127.000.000.001、
+# 未加方括号的十六进制冒号串）：ipaddress 解析不了，但操作系统解析器
+# 会把它们当 IP 处理（如映射到 127.0.0.1），一律按不安全字面量拒绝（fail closed）。
+
+
+def _numeric_literal_host(host: str) -> bool:
+    if _NUMERIC_HOST_RE.fullmatch(host) or _HEX_HOST_RE.fullmatch(host):
+        return True
+    return ":" in host and _HEX_COLON_HOST_RE.fullmatch(host) is not None
+
+
 def _remote_source_blocked(src: str) -> bool:
     """非 http(s)、localhost/.local 或私网/保留 IP 字面量的远程源一律拒绝。"""
     try:
@@ -64,7 +79,8 @@ def _remote_source_blocked(src: str) -> bool:
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return False  # DNS 名称：不做解析（范围外）
+        # 不是合法 IP 字面量：数字型编码变体视为不安全，其余视为 DNS 名称。
+        return _numeric_literal_host(host)
     return any(ip in net for net in _BLOCKED_NETWORKS)
 
 
