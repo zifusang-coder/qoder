@@ -220,6 +220,117 @@ async def test_confirm_bot_failure_fails_job_keeps_screenshot(
     assert job.bot_screenshot == "bot/task-42/screen-1.png"
 
 
+def _bot_confirm_success_response(**extra):
+    payload = {
+        "state": "published",
+        "external_id": "ext-42",
+        "url": "https://www.example.com/p/42",
+    }
+    payload.update(extra)
+    return httpx.Response(200, json=payload)
+
+
+async def _awaiting_confirm_job(client, db_session, bot_env):
+    """执行浏览器发布到 awaiting_confirm，返回 job_id。"""
+    job_id, _account_id = await _approved_browser_job(client, db_session)
+    respx.post(PUBLISH_URL).mock(return_value=_bot_publish_response("task-42"))
+    await execute_job(
+        db_session,
+        uuid.UUID(job_id),
+        adapter_for("xiaohongshu"),
+        tenant_id=DEFAULT_TENANT_ID,
+        actor="tester",
+        storage=FakeStorage(),
+    )
+    return job_id
+
+
+@respx.mock
+async def test_confirm_success_refreshes_bot_screenshot(client, db_session, bot_env):
+    job_id = await _awaiting_confirm_job(client, db_session, bot_env)
+    respx.post(f"{CONFIRM_URL}/task-42/confirm").mock(
+        return_value=_bot_confirm_success_response(
+            screenshot="bot/task-42/screen-2.png"
+        )
+    )
+
+    response = await client.post(f"/api/publish/jobs/{job_id}/confirm")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["bot_screenshot"] == "bot/task-42/screen-2.png"
+
+    job = await _job_state(db_session, job_id)
+    assert job.bot_screenshot == "bot/task-42/screen-2.png"
+
+
+@respx.mock
+async def test_confirm_without_url_keeps_prior_external_url(
+    client, db_session, bot_env
+):
+    job_id = await _awaiting_confirm_job(client, db_session, bot_env)
+    prior_url = "https://www.example.com/p/41"
+    job = await _job_state(db_session, job_id)
+    job.external_url = prior_url
+    await db_session.commit()
+    respx.post(f"{CONFIRM_URL}/task-42/confirm").mock(
+        # bot 响应缺少 url，不能把已有外部链接抹成空值
+        return_value=httpx.Response(
+            200,
+            json={"state": "published", "external_id": "ext-42", "url": None},
+        )
+    )
+
+    response = await client.post(f"/api/publish/jobs/{job_id}/confirm")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["external_url"] == prior_url
+
+    job = await _job_state(db_session, job_id)
+    assert job.external_url == prior_url
+    assert job.external_id == "ext-42"
+    assert job.bot_state == "confirmed"
+
+
+@respx.mock
+async def test_confirm_rejects_overlong_url_without_db_error(
+    client, db_session, bot_env
+):
+    job_id = await _awaiting_confirm_job(client, db_session, bot_env)
+    respx.post(f"{CONFIRM_URL}/task-42/confirm").mock(
+        return_value=_bot_confirm_success_response(url="https://x.example.com/" + "a" * 1100)
+    )
+
+    response = await client.post(f"/api/publish/jobs/{job_id}/confirm")
+
+    assert response.status_code == 422, response.text
+    assert response.json()["code"] == "bot_payload_invalid"
+
+    job = await _job_state(db_session, job_id)
+    assert job.status == "published"
+    assert job.bot_state == "awaiting_confirm"
+    assert job.external_url == ""
+
+
+@respx.mock
+async def test_confirm_twice_second_rejected_bot_called_once(
+    client, db_session, bot_env
+):
+    job_id = await _awaiting_confirm_job(client, db_session, bot_env)
+    route = respx.post(f"{CONFIRM_URL}/task-42/confirm").mock(
+        return_value=_bot_confirm_success_response()
+    )
+
+    first = await client.post(f"/api/publish/jobs/{job_id}/confirm")
+    second = await client.post(f"/api/publish/jobs/{job_id}/confirm")
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 409
+    assert second.json()["code"] == "job_not_awaiting_confirm"
+    # 状态复核在锁内完成，第二次请求不再触发 bot confirm
+    assert route.call_count == 1
+
+
+@respx.mock
 async def test_confirm_on_non_awaiting_job_returns_409(client, db_session):
     job_id, _account_id = await _approved_browser_job(client, db_session)
 

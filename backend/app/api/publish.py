@@ -28,7 +28,6 @@ from app.publish.registry import (
 )
 from app.publish.state import InvalidTransition
 from app.services.audit import record, record_best_effort
-from app.services.bot_client import bot_confirm
 from app.services.precheck import run_precheck
 from app.services.publish import (
     ContentChanged,
@@ -36,6 +35,7 @@ from app.services.publish import (
     JobNotReschedulable,
     apply_action,
     apply_precheck,
+    confirm_job,
     execute_job,
     export_job,
     reopen,
@@ -665,48 +665,15 @@ async def confirm_publish(
     session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> JobOut:
     """人工确认浏览器平台草稿：调 bot confirm 并回写外部链接与状态。"""
-    job = await _owned_job(session, job_id, user)
-    if job.status != "published" or job.bot_state != "awaiting_confirm":
-        raise AppError(
-            "job_not_awaiting_confirm", "任务不在等待人工确认状态", 409
-        )
-
-    payload = await bot_confirm(job.external_id)
-    state = str(payload.get("state") or "")
-
-    if state == "failed":
-        # 提交失败仍保留截图供人工核查平台侧实际状态
-        job = await apply_action(
+    try:
+        job = await confirm_job(
             session,
-            job.id,
-            "fail",
+            _job_id(job_id),
             tenant_id=user.tenant_id,
             actor=user.email,
-            note="人工确认提交失败",
-            fields={
-                "bot_state": "failed",
-                "error": "人工确认提交失败，请到平台后台核实",
-            },
         )
-        await record_best_effort(
-            session,
-            tenant_id=user.tenant_id,
-            action="publish.bot_confirm",
-            actor=user,
-            resource_type="publish_job",
-            resource_id=str(job.id),
-            detail={"state": "failed"},
-            request=request,
-        )
-        return await _job_out(session, job)
-
-    external_id = payload.get("external_id")
-    external_url = payload.get("url")
-    job.external_id = external_id if isinstance(external_id, str) else job.external_id
-    job.external_url = external_url if isinstance(external_url, str) else ""
-    job.bot_state = "confirmed"
-    await session.commit()
-    await session.refresh(job)
+    except JobNotFound as exc:
+        raise AppError("not_found", "发布任务不存在", 404) from exc
     await record_best_effort(
         session,
         tenant_id=user.tenant_id,
@@ -714,7 +681,7 @@ async def confirm_publish(
         actor=user,
         resource_type="publish_job",
         resource_id=str(job.id),
-        detail={"state": "confirmed"},
+        detail={"state": job.bot_state},
         request=request,
     )
     return await _job_out(session, job)

@@ -20,6 +20,7 @@ from app.publish.base import (
 from app.publish.credentials import merge_credential_patch
 from app.publish.export import MANUAL_EXPORT_PLATFORMS, ExportAdapter
 from app.publish.state import InvalidTransition, next_status
+from app.services.bot_client import bot_confirm
 from app.storage import StorageBackend
 
 logger = logging.getLogger(__name__)
@@ -557,6 +558,62 @@ async def execute_job(
                 return published
             return reloaded
     return published
+
+
+async def confirm_job(
+    session: AsyncSession,
+    job_id: uuid.UUID,
+    *,
+    tenant_id: str,
+    actor: str,
+) -> PublishJob:
+    """人工确认浏览器平台草稿：行锁内复核状态后调 bot confirm 并回写字段。"""
+    # 先锁行再复核状态：并发双击时第二个请求阻塞到首个提交后读到
+    # confirmed 直接 409，不会重复触发 bot confirm（SQLite 忽略 FOR UPDATE，
+    # 真实部署 PostgreSQL 下生效）
+    job = await _locked_job(session, job_id, tenant_id)
+    if job.status != "published" or job.bot_state != "awaiting_confirm":
+        raise AppError("job_not_awaiting_confirm", "任务不在等待人工确认状态", 409)
+
+    payload = await bot_confirm(job.external_id)
+    state = str(payload.get("state") or "")
+
+    if state == "failed":
+        # 提交失败仍保留截图供人工核查平台侧实际状态
+        return await apply_action(
+            session,
+            job_id,
+            "fail",
+            tenant_id=tenant_id,
+            actor=actor,
+            note="人工确认提交失败",
+            fields={
+                "bot_state": "failed",
+                "error": "人工确认提交失败，请到平台后台核实",
+            },
+        )
+
+    # 仅在 bot 返回非空字符串时回写，避免把已有外部链接/截图抹成空值
+    fields: dict = {"bot_state": "confirmed"}
+    for key, raw in (
+        ("external_id", payload.get("external_id")),
+        ("external_url", payload.get("url")),
+        ("bot_screenshot", payload.get("screenshot")),
+    ):
+        if isinstance(raw, str) and raw:
+            fields[key] = raw
+    try:
+        # 与 apply_action 同源的白名单长度校验，超长值在落库前被拒绝
+        _validate_fields(fields)
+    except ValueError as exc:
+        raise AppError(
+            "bot_payload_invalid", "publisher-bot 返回字段超出长度限制", 422
+        ) from exc
+    for key, value in fields.items():
+        setattr(job, key, value)
+    await session.commit()
+    await session.refresh(job)
+    return job
 
 
 def _as_utc(value: datetime | None) -> datetime | None:
