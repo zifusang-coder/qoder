@@ -196,6 +196,9 @@ async def test_list_due_jobs_only_auto_publish_pairs_and_due(worker_factory):
         xiaohongshu = await _seed_content(
             session, platform="xiaohongshu", kind="note", title="小红书"
         )
+        kuaishou_note = await _seed_content(
+            session, platform="kuaishou", kind="note", title="快手笔记"
+        )
         baijiahao = await _seed_content(
             session, platform="baijiahao", kind="article", title="百家号"
         )
@@ -230,9 +233,15 @@ async def test_list_due_jobs_only_auto_publish_pairs_and_due(worker_factory):
                 ),
                 _job(
                     xiaohongshu,
-                    key="manual-export",
+                    key="xiaohongshu-due",
                     status="approved",
                     scheduled_at=now - timedelta(minutes=5),
+                ),
+                _job(
+                    kuaishou_note,
+                    key="kuaishou-note-manual",
+                    status="approved",
+                    scheduled_at=now - timedelta(minutes=5, seconds=30),
                 ),
                 _job(
                     baijiahao,
@@ -242,7 +251,7 @@ async def test_list_due_jobs_only_auto_publish_pairs_and_due(worker_factory):
                 ),
                 _job(
                     bilibili,
-                    key="bilibili-pending",
+                    key="bilibili-due",
                     status="approved",
                     scheduled_at=now - timedelta(minutes=7),
                 ),
@@ -270,8 +279,11 @@ async def test_list_due_jobs_only_auto_publish_pairs_and_due(worker_factory):
 
         due = await list_due_jobs(session, now)
 
-    # 只有「平台 + 内容类型」可自动发布的三类任务进入扫描，按 scheduled_at 升序
+    # 只有「平台 + 内容类型」可自动发布的任务进入扫描，按 scheduled_at 升序；
+    # 小红书笔记与 B站视频已切换为浏览器机器人自动发布
     assert [job.idempotency_key for job in due] == [
+        "bilibili-due",
+        "xiaohongshu-due",
         "toutiao-video-due",
         "douyin-due",
         "wechat-due",

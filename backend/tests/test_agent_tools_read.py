@@ -353,7 +353,7 @@ async def test_platform_capabilities_exposes_matrix(db_session):
     )
     by_key = {item["platform"]: item for item in result.data["items"]}
     assert by_key["wechat"]["capabilities"]["article"] == "auto_publish"
-    assert by_key["xiaohongshu"]["capabilities"]["note"] == "manual_export"
+    assert by_key["xiaohongshu"]["capabilities"]["note"] == "auto_publish"
 
 
 async def test_publish_and_media_job_reads(db_session):

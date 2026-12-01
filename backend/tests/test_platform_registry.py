@@ -23,12 +23,16 @@ EXPECTED = {
     "wechat": ("公众号", {"article": CAP_AUTO}, CAP_AUTO),
     "douyin": ("抖音", {"video": CAP_AUTO}, CAP_AUTO),
     "toutiao": ("头条", {"video": CAP_AUTO, "article": CAP_PENDING}, CAP_AUTO),
-    "xiaohongshu": ("小红书", {"note": CAP_MANUAL, "article": CAP_MANUAL}, CAP_MANUAL),
+    "xiaohongshu": (
+        "小红书",
+        {"note": CAP_AUTO, "article": CAP_MANUAL},
+        CAP_AUTO,
+    ),
     "zhihu": ("知乎", {"article": CAP_MANUAL}, CAP_MANUAL),
-    "kuaishou": ("快手", {"video": CAP_MANUAL, "note": CAP_MANUAL}, CAP_MANUAL),
-    "channels": ("视频号", {"video": CAP_MANUAL, "article": CAP_MANUAL}, CAP_MANUAL),
+    "kuaishou": ("快手", {"video": CAP_AUTO, "note": CAP_MANUAL}, CAP_AUTO),
+    "channels": ("视频号", {"video": CAP_AUTO, "article": CAP_MANUAL}, CAP_AUTO),
     "baijiahao": ("百家号", {"article": CAP_PENDING}, CAP_PENDING),
-    "bilibili": ("B站", {"video": CAP_PENDING}, CAP_PENDING),
+    "bilibili": ("B站", {"video": CAP_AUTO}, CAP_AUTO),
 }
 
 
@@ -47,11 +51,23 @@ def test_every_platform_has_expected_capabilities():
 
 def test_auto_and_manual_sets_are_derived():
     assert AUTO_PUBLISH_PAIRS == (
+        ("bilibili", "video"),
+        ("channels", "video"),
         ("douyin", "video"),
+        ("kuaishou", "video"),
         ("toutiao", "video"),
         ("wechat", "article"),
+        ("xiaohongshu", "note"),
     )
-    assert AUTO_PUBLISH_PLATFORMS == {"wechat", "douyin", "toutiao"}
+    assert AUTO_PUBLISH_PLATFORMS == {
+        "bilibili",
+        "channels",
+        "douyin",
+        "kuaishou",
+        "toutiao",
+        "wechat",
+        "xiaohongshu",
+    }
     assert MANUAL_EXPORT_PLATFORMS == {
         "xiaohongshu",
         "zhihu",
@@ -78,6 +94,10 @@ CREDENTIAL_KEYS = {
     "douyin": {"client_key", "client_secret", "open_id", "refresh_token"},
     "toutiao": {"client_key", "client_secret", "open_id", "refresh_token"},
     "baijiahao": {"app_id", "app_token"},
+    "xiaohongshu": {"bot_session"},
+    "kuaishou": {"bot_session"},
+    "channels": {"bot_session"},
+    "bilibili": {"bot_session"},
 }
 
 SECRET_KEYS = {
@@ -85,6 +105,10 @@ SECRET_KEYS = {
     "douyin": {"client_secret", "refresh_token"},
     "toutiao": {"client_secret", "refresh_token"},
     "baijiahao": {"app_token"},
+    "xiaohongshu": set(),
+    "kuaishou": set(),
+    "channels": set(),
+    "bilibili": set(),
 }
 
 META_FIELDS = {
@@ -96,6 +120,10 @@ META_FIELDS = {
         "metrics_capability",
     ),
     "toutiao": ("author",),
+    "xiaohongshu": ("browser_enabled", "session_expires_at"),
+    "kuaishou": ("browser_enabled", "session_expires_at"),
+    "channels": ("browser_enabled", "session_expires_at"),
+    "bilibili": ("browser_enabled", "session_expires_at"),
 }
 
 
@@ -147,9 +175,25 @@ def test_registry_cannot_be_mutated():
 
 
 def test_adapter_registry_covers_auto_and_pending_platforms():
-    from app.publish.adapters import ADAPTERS, adapter_for
+    from app.publish.adapters import (
+        ADAPTERS,
+        BROWSER_ADAPTER_PLATFORMS,
+        adapter_for,
+    )
+    from app.publish.browser import BrowserAdapter
 
     assert set(ADAPTERS) == {"wechat", "douyin", "toutiao", "baijiahao"}
+    assert BROWSER_ADAPTER_PLATFORMS == (
+        "xiaohongshu",
+        "channels",
+        "kuaishou",
+        "bilibili",
+    )
     assert adapter_for("douyin").platform == "douyin"
+    browser = adapter_for("xiaohongshu")
+    assert isinstance(browser, BrowserAdapter)
+    assert browser.platform == "xiaohongshu"
+    assert browser.capability == "auto_publish"
+    assert adapter_for("bilibili").platform == "bilibili"
     with pytest.raises(Exception, match="暂不支持自动发布"):
-        adapter_for("xiaohongshu")
+        adapter_for("zhihu")

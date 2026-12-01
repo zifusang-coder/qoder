@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 
+from app.errors import AppError
 from app.models.audit import AuditLog
 from app.models.publish import PlatformAccount
 from app.security import decrypt_secret
@@ -161,7 +162,7 @@ async def test_manual_platform_accepts_only_empty_credential(client):
         client, platform="xiaohongshu", credential={}, meta={}
     )
     assert ok.status_code == 201
-    assert ok.json()["capability"] == "manual_export"
+    assert ok.json()["capability"] == "auto_publish"
 
     rejected = await _create(
         client,
@@ -208,8 +209,22 @@ async def test_platforms_endpoint_exposes_matrix_without_secrets(client):
     ]
     by_key = {item["key"]: item for item in specs}
     assert by_key["wechat"]["capability"] == "auto_publish"
-    assert by_key["xiaohongshu"]["capability"] == "manual_export"
+    assert by_key["xiaohongshu"]["capability"] == "auto_publish"
+    assert by_key["zhihu"]["capability"] == "manual_export"
     assert by_key["baijiahao"]["capability"] == "pending"
+    assert by_key["xiaohongshu"]["credential_fields"] == [
+        {
+            "key": "bot_session",
+            "label": "bot 会话",
+            "secret": False,
+            "required": False,
+            "placeholder": "扫码后自动生成",
+        }
+    ]
+    assert by_key["xiaohongshu"]["meta_fields"] == [
+        "browser_enabled",
+        "session_expires_at",
+    ]
     secret_fields = {
         field["key"]
         for field in by_key["douyin"]["credential_fields"]
@@ -310,3 +325,179 @@ async def test_account_permanent_delete_blocked_by_publish_jobs(client):
     blocked = await client.delete(f"/api/accounts/{account_id}/permanent")
     assert blocked.status_code == 409
     assert blocked.json()["code"] == "account_has_publish_history"
+
+
+async def test_browser_meta_validation(client):
+    ok = await _create(
+        client,
+        platform="xiaohongshu",
+        meta={"browser_enabled": True, "session_expires_at": "2026-12-31"},
+    )
+    assert ok.status_code == 201
+    assert ok.json()["meta"] == {
+        "browser_enabled": True,
+        "session_expires_at": "2026-12-31",
+    }
+
+    bad_bool = await _create(
+        client, platform="xiaohongshu", meta={"browser_enabled": "yes"}
+    )
+    assert bad_bool.status_code == 422
+
+    bad_type = await _create(
+        client, platform="xiaohongshu", meta={"session_expires_at": 12}
+    )
+    assert bad_type.status_code == 422
+
+    too_long = await _create(
+        client,
+        platform="xiaohongshu",
+        meta={"session_expires_at": "x" * 33},
+    )
+    assert too_long.status_code == 422
+
+
+async def _browser_account(client):
+    created = await _create(client, platform="xiaohongshu")
+    assert created.status_code == 201
+    return created.json()["id"]
+
+
+async def test_bot_login_proxies_bot_and_writes_audit(client, db_session, monkeypatch):
+    account_id = await _browser_account(client)
+
+    async def fake_login(platform, account_id_value):
+        assert platform == "xiaohongshu"
+        assert account_id_value == account_id
+        return {"session_id": "sess-1", "qr_png_base64": "qr-data"}
+
+    monkeypatch.setattr("app.api.accounts.bot_login", fake_login)
+
+    response = await client.post(f"/api/accounts/{account_id}/bot-login")
+    assert response.status_code == 200
+    assert response.json() == {"session_id": "sess-1", "qr_png_base64": "qr-data"}
+
+    audits = (
+        await db_session.execute(
+            select(AuditLog).where(AuditLog.action == "account.bot_login")
+        )
+    ).scalars().all()
+    assert [audit.resource_id for audit in audits] == [account_id]
+
+
+async def test_bot_login_rejects_non_browser_platform(client, monkeypatch):
+    created = await _create(client, credential=WECHAT)
+    account_id = created.json()["id"]
+
+    async def fail_login(platform, account_id_value):
+        raise AssertionError("不应调用 bot 登录")
+
+    monkeypatch.setattr("app.api.accounts.bot_login", fail_login)
+
+    response = await client.post(f"/api/accounts/{account_id}/bot-login")
+    assert response.status_code == 409
+    assert response.json()["code"] == "bot_platform_unsupported"
+
+
+async def test_bot_login_poll_confirmed_updates_account(client, db_session, monkeypatch):
+    account_id = await _browser_account(client)
+
+    async def fake_status(platform, session_id):
+        assert platform == "xiaohongshu"
+        return {"state": "confirmed", "account_id": account_id}
+
+    monkeypatch.setattr("app.api.accounts.bot_login_status", fake_status)
+
+    response = await client.get(f"/api/accounts/{account_id}/bot-login/sess-1")
+    assert response.status_code == 200
+    assert response.json() == {"state": "confirmed", "account_id": account_id}
+
+    account = await db_session.get(PlatformAccount, uuid.UUID(account_id))
+    assert account.meta["browser_enabled"] is True
+    creds = json.loads(decrypt_secret(account.credential_enc))
+    assert creds == {"bot_session": "sess-1"}
+
+    audits = (
+        await db_session.execute(
+            select(AuditLog).where(AuditLog.action == "account.bot_login")
+        )
+    ).scalars().all()
+    assert [audit.detail.get("state") for audit in audits] == ["confirmed"]
+
+
+async def test_bot_login_poll_pending_keeps_account_untouched(
+    client, db_session, monkeypatch
+):
+    account_id = await _browser_account(client)
+
+    async def fake_status(platform, session_id):
+        return {"state": "pending", "account_id": account_id}
+
+    monkeypatch.setattr("app.api.accounts.bot_login_status", fake_status)
+
+    response = await client.get(f"/api/accounts/{account_id}/bot-login/sess-1")
+    assert response.status_code == 200
+    assert response.json()["state"] == "pending"
+
+    account = await db_session.get(PlatformAccount, uuid.UUID(account_id))
+    assert account.meta == {}
+    creds = json.loads(decrypt_secret(account.credential_enc))
+    assert creds == {}
+
+
+async def test_bot_login_poll_propagates_bot_error(client, monkeypatch):
+    account_id = await _browser_account(client)
+
+    async def fake_status(platform, session_id):
+        raise AppError("bot_not_configured", "publisher-bot 未配置", 503)
+
+    monkeypatch.setattr("app.api.accounts.bot_login_status", fake_status)
+
+    response = await client.get(f"/api/accounts/{account_id}/bot-login/sess-1")
+    assert response.status_code == 503
+    assert response.json()["code"] == "bot_not_configured"
+
+
+async def test_bot_session_check_returns_validity_and_syncs_meta(
+    client, db_session, monkeypatch
+):
+    account_id = await _browser_account(client)
+
+    async def fake_check(platform, account_id_value):
+        assert platform == "xiaohongshu"
+        return {"valid": True, "checked_at": "2026-12-01T00:00:00+00:00"}
+
+    monkeypatch.setattr("app.api.accounts.bot_check_session", fake_check)
+
+    response = await client.get(f"/api/accounts/{account_id}/bot-session")
+    assert response.status_code == 200
+    assert response.json() == {"valid": True, "checked_at": "2026-12-01T00:00:00+00:00"}
+
+    account = await db_session.get(PlatformAccount, uuid.UUID(account_id))
+    assert account.meta["browser_enabled"] is True
+
+
+async def test_bot_session_invalid_updates_meta_false(client, db_session, monkeypatch):
+    account_id = await _browser_account(client)
+
+    async def fake_check(platform, account_id_value):
+        return {"valid": False, "checked_at": "2026-12-01T00:00:00+00:00"}
+
+    monkeypatch.setattr("app.api.accounts.bot_check_session", fake_check)
+
+    response = await client.get(f"/api/accounts/{account_id}/bot-session")
+    assert response.status_code == 200
+    assert response.json()["valid"] is False
+
+    account = await db_session.get(PlatformAccount, uuid.UUID(account_id))
+    assert account.meta["browser_enabled"] is False
+
+
+async def test_bot_login_unknown_account_returns_404(client, monkeypatch):
+    async def fail_login(platform, account_id_value):
+        raise AssertionError("不应调用 bot 登录")
+
+    monkeypatch.setattr("app.api.accounts.bot_login", fail_login)
+
+    response = await client.post(f"/api/accounts/{uuid.uuid4()}/bot-login")
+    assert response.status_code == 404
