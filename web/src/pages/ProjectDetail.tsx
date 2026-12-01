@@ -6,6 +6,7 @@ import { api } from "../client";
 import MediaPreview from "../components/MediaPreview";
 import { useLiveSnapshot } from "../live";
 import {
+  COVER_RATIOS,
   formatDuration,
   isMediaJobActive,
   mediaFileName,
@@ -48,7 +49,13 @@ const VOICES: [string, string][] = [
   ["zh-TW-HsiaoChenNeural", "曉臻 · 台湾女声"],
 ];
 
-type MediaMode = "short-video" | "tts-voiceover";
+const MEDIA_SKILL_LABELS: Record<string, string> = {
+  "short-video": "短视频",
+  "tts-voiceover": "配音",
+  "cover-image": "封面",
+};
+
+type MediaMode = "short-video" | "tts-voiceover" | "cover-image";
 
 
 export default function ProjectDetail() {
@@ -82,6 +89,9 @@ export default function ProjectDetail() {
     "dark",
   );
   const [mediaRate, setMediaRate] = useState("+0%");
+  const [mediaSubtitle, setMediaSubtitle] = useState("");
+  const [mediaStyle, setMediaStyle] = useState("杂志简约");
+  const [mediaRatio, setMediaRatio] = useState<string>("wechat_cover");
   const [mediaNotice, setMediaNotice] = useState<Notice | null>(null);
   const [activeMediaJobId, setActiveMediaJobId] = useState("");
   const [openMedia, setOpenMedia] = useState("");
@@ -109,6 +119,9 @@ export default function ProjectDetail() {
     queryFn: () =>
       api<MediaJob>(`/projects/${projectId}/media/jobs/${activeMediaJobId}`),
     enabled: Boolean(projectId && activeMediaJobId),
+    // SSE 断流时兜底轮询：任务进入终态后自动停止。
+    refetchInterval: (query) =>
+      isMediaJobActive(query.state.data?.status) ? 2000 : false,
   });
   useLiveSnapshot<MediaJob>(
     ["mediaJob", projectId, activeMediaJobId],
@@ -272,11 +285,12 @@ export default function ProjectDetail() {
     qc.invalidateQueries({ queryKey: ["contents", projectId] });
     setMediaNotice({
       kind: "ok",
-      text: `已生成${job.skill_id === "short-video" ? "短视频" : "配音"}，可在下方预览`,
+      text: `已生成${MEDIA_SKILL_LABELS[job.skill_id] ?? "媒体"}，可在下方预览`,
     });
     setMediaTopic("");
     setMediaText("");
     setMediaTitle("");
+    setMediaSubtitle("");
   }, [mediaJob.data, projectId, qc]);
 
   function submitContent(event: FormEvent) {
@@ -313,7 +327,23 @@ export default function ProjectDetail() {
       setMediaNotice({ kind: "error", text: "请填写口播稿" });
       return;
     }
+    if (mediaMode === "cover-image" && !mediaTitle.trim()) {
+      setMediaNotice({ kind: "error", text: "请填写封面标题" });
+      return;
+    }
     setMediaNotice(null);
+    if (mediaMode === "cover-image") {
+      createMedia.mutate({
+        skill: mediaMode,
+        body: {
+          title: mediaTitle.trim().slice(0, 60),
+          subtitle: mediaSubtitle.trim() || null,
+          style: mediaStyle.trim() || "杂志简约",
+          ratio: mediaRatio,
+        },
+      });
+      return;
+    }
     const common = {
       title: mediaTitle.trim(),
       platform: mediaPlatform,
@@ -499,11 +529,12 @@ export default function ProjectDetail() {
             onSubmit={submitMedia}
           >
             <h2 className="font-medium">AI 媒体生成</h2>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
               {(
                 [
                   ["short-video", "短视频"],
                   ["tts-voiceover", "口播配音"],
+                  ["cover-image", "AI 封面"],
                 ] as const
               ).map(([value, label]) => (
                 <button
@@ -573,7 +604,7 @@ export default function ProjectDetail() {
                   使用 edge-tts 生成配音与字幕
                 </label>
               </>
-            ) : (
+            ) : mediaMode === "tts-voiceover" ? (
               <>
                 <label className="block space-y-1 text-sm text-ink-500">
                   <span>口播稿</span>
@@ -601,7 +632,60 @@ export default function ProjectDetail() {
                   </select>
                 </label>
               </>
+            ) : (
+              <>
+                <label className="block space-y-1 text-sm text-ink-500">
+                  <span>标题</span>
+                  <input
+                    className="input text-ink-900"
+                    maxLength={60}
+                    required
+                    value={mediaTitle}
+                    onChange={(e) => setMediaTitle(e.target.value)}
+                    placeholder="封面主标题"
+                  />
+                </label>
+                <label className="block space-y-1 text-sm text-ink-500">
+                  <span>副标题（可选）</span>
+                  <input
+                    className="input text-ink-900"
+                    maxLength={80}
+                    value={mediaSubtitle}
+                    onChange={(e) => setMediaSubtitle(e.target.value)}
+                    placeholder="封面副标题"
+                  />
+                </label>
+                <label className="block space-y-1 text-sm text-ink-500">
+                  <span>风格</span>
+                  <input
+                    className="input text-ink-900"
+                    maxLength={60}
+                    value={mediaStyle}
+                    onChange={(e) => setMediaStyle(e.target.value)}
+                    placeholder="例如：杂志简约"
+                  />
+                </label>
+                <label className="block space-y-1 text-sm text-ink-500">
+                  <span>比例</span>
+                  <select
+                    className="input text-ink-900"
+                    value={mediaRatio}
+                    onChange={(e) => setMediaRatio(e.target.value)}
+                  >
+                    {COVER_RATIOS.map((item) => (
+                      <option key={item.value} value={item.value}>
+                        {item.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <p className="text-xs text-ink-500">
+                  需要在 设置 → 图像模型 配置 DashScope Key；封面完成后可在右侧媒体产物预览。
+                </p>
+              </>
             )}
+            {mediaMode !== "cover-image" && (
+              <>
             <label className="block space-y-1 text-sm text-ink-500">
               <span>标题（可选）</span>
               <input
@@ -646,6 +730,8 @@ export default function ProjectDetail() {
               生成任务会进入后台队列（需要运行 make worker），完成后自动刷新；
               配音还需访问 edge-tts 网络。
             </p>
+              </>
+            )}
             <button
               className="btn-primary w-full"
               disabled={mediaJobBusy}
@@ -710,7 +796,10 @@ export default function ProjectDetail() {
               还没有媒体产物，先在左侧生成短视频或配音。
             </p>
           )}
-          {media.data?.items.map((item) => (
+          {media.data?.items.map((item) => {
+            const imagePath =
+              item.files.find((file) => file.kind === "image")?.path ?? null;
+            return (
             <article
               key={item.content_id}
               className="card p-4"
@@ -756,6 +845,15 @@ export default function ProjectDetail() {
                 文件：
                 {item.files.map((file) => mediaFileName(file.path)).join("、")}
               </p>
+              {imagePath && (
+                <div className="mt-3 border-t border-line pt-3">
+                  <MediaPreview
+                    projectId={projectId}
+                    path={imagePath}
+                    title={item.title}
+                  />
+                </div>
+              )}
               {openMedia === item.content_id && item.preview && (
                 <div className="mt-3 space-y-3 border-t border-line pt-3">
                   <MediaPreview
@@ -779,7 +877,8 @@ export default function ProjectDetail() {
                 </div>
               )}
             </article>
-          ))}
+            );
+          })}
         </section>
 
         <section className="space-y-3">

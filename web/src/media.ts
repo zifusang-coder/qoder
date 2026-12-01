@@ -60,3 +60,16 @@ export function formatBytes(size: number): string {
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
+
+export const COVER_RATIOS = [
+  { value: "wechat_cover", label: "公众号封面 900×383" },
+  { value: "xhs_first", label: "小红书首图 1080×1440" },
+  { value: "video_cover", label: "视频封面 1280×720" },
+] as const;
+
+export function coverButtonDisabled(
+  imagegenConfigured: boolean,
+  pending: boolean,
+): boolean {
+  return !imagegenConfigured || pending;
+}

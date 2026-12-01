@@ -1,10 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../auth-context";
 import { api } from "../client";
 import EmptyState, { InlineError } from "../components/EmptyState";
 import PlatformPreview from "../components/PlatformPreview";
+import { coverButtonDisabled, isMediaJobActive } from "../media";
 import {
   FALLBACK_PLATFORMS,
   capabilityFor,
@@ -28,9 +29,11 @@ import {
   jobStatusLabel,
   platformLabel,
   type Account,
+  type ImagegenStatus,
   type Job,
   type JobActionKind,
   type JobList,
+  type MediaJob,
   type PrecheckResult,
   type VersionList,
 } from "../types";
@@ -94,6 +97,24 @@ function slotChipClass(recommended: boolean, selected: boolean): string {
   return "border-line bg-white text-ink-700 hover:border-brand-200";
 }
 
+// 生成封面按钮的媒体任务状态文案（终态 failed 附带错误码与信息）。
+function coverJobStatusText(job: MediaJob): string {
+  switch (job.status) {
+    case "queued":
+      return "封面排队中";
+    case "running":
+      return "封面生成中…";
+    case "succeeded":
+      return "封面已生成并挂到内容";
+    default: {
+      const reason = [job.error_code, job.error_message]
+        .filter(Boolean)
+        .join("：");
+      return `封面生成失败${reason ? `：${reason}` : ""}`;
+    }
+  }
+}
+
 export default function Publish() {
   const qc = useQueryClient();
   const { canWrite, isAdmin } = useAuth();
@@ -108,6 +129,8 @@ export default function Publish() {
   const [cancelingId, setCancelingId] = useState("");
   const [confirmDeleteJob, setConfirmDeleteJob] = useState("");
   const [draftThemes, setDraftThemes] = useState<Record<string, string>>({});
+  // 发布任务 id → 生成封面返回的媒体任务（含轮询后的最新状态）。
+  const [coverJobs, setCoverJobs] = useState<Record<string, MediaJob>>({});
   const quickSlots = slotSuggestions(new Date()).slice(0, 6);
 
   const jobs = useQuery({
@@ -127,6 +150,14 @@ export default function Publish() {
   const wechatThemes = useQuery({
     queryKey: ["wechat-themes"],
     queryFn: () => api<CustomWechatTheme[]>("/wechat-themes"),
+    enabled:
+      canWrite &&
+      (jobs.data?.items ?? []).some((job) => job.platform === "wechat"),
+  });
+  // 图像模型配置状态：未配置时禁用「生成封面」。
+  const imagegen = useQuery({
+    queryKey: ["imagegen"],
+    queryFn: () => api<ImagegenStatus>("/settings/imagegen"),
     enabled:
       canWrite &&
       (jobs.data?.items ?? []).some((job) => job.platform === "wechat"),
@@ -270,6 +301,65 @@ export default function Publish() {
     },
   });
 
+  const generateCover = useMutation({
+    mutationFn: (job: Job) =>
+      api<MediaJob>(`/publish/jobs/${job.id}/cover`, {
+        method: "POST",
+        body: JSON.stringify({ style: "杂志简约", ratio: "wechat_cover" }),
+      }),
+    onSuccess: (coverJob, job) => {
+      setCoverJobs((prev) => ({ ...prev, [job.id]: coverJob }));
+      setFeedback({
+        jobId: job.id,
+        kind: "ok",
+        text: "已提交封面生成任务",
+      });
+    },
+    onError: (err, job) => {
+      setFeedback({
+        jobId: job.id,
+        kind: "error",
+        text: errorText(err),
+      });
+    },
+  });
+
+  // 轮询未到终态的封面媒体任务，全部终态后停表。
+  const activeCoverJobs = Object.entries(coverJobs).filter(([, mediaJob]) =>
+    isMediaJobActive(mediaJob.status),
+  );
+  const coverPoll = useQuery({
+    queryKey: ["cover-jobs", activeCoverJobs.map(([, mediaJob]) => mediaJob.id)],
+    queryFn: () =>
+      Promise.all(
+        activeCoverJobs.map(([, mediaJob]) =>
+          api<MediaJob>(
+            `/projects/${mediaJob.project_id}/media/jobs/${mediaJob.id}`,
+          ),
+        ),
+      ),
+    enabled: activeCoverJobs.length > 0,
+    refetchInterval: 2000,
+  });
+  useEffect(() => {
+    const updates = coverPoll.data;
+    if (!updates) return;
+    setCoverJobs((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const publishJobId of Object.keys(next)) {
+        const updated = updates.find(
+          (item) => item.id === next[publishJobId].id,
+        );
+        if (updated && updated.status !== next[publishJobId].status) {
+          next[publishJobId] = updated;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [coverPoll.data]);
+
   const confirmBot = useMutation({
     // 浏览器平台机器人停在 awaiting_confirm 时人工确认发布。
     mutationFn: (job: Job) =>
@@ -406,6 +496,7 @@ export default function Publish() {
           const schedulePending =
             reschedule.isPending && reschedule.variables?.job.id === job.id;
           const note = feedback?.jobId === job.id ? feedback : null;
+          const coverJob = coverJobs[job.id] ?? null;
           const missingAccount =
             capability === "auto_publish" && !job.account_id;
           const accountLabel = job.account_name
@@ -570,6 +661,53 @@ export default function Publish() {
                           ? "生成草稿中…"
                           : "生成公众号草稿"}
                       </button>
+                      <button
+                        type="button"
+                        className="rounded border border-line px-4 py-2 text-sm text-ink-700 hover:border-brand-300 hover:text-brand-700 disabled:opacity-50"
+                        disabled={coverButtonDisabled(
+                          Boolean(imagegen.data?.configured),
+                          generateCover.isPending,
+                        )}
+                        title={
+                          imagegen.data && !imagegen.data.configured
+                            ? "先在 设置 → 图像模型 配置 DashScope Key"
+                            : undefined
+                        }
+                        onClick={() => {
+                          setFeedback(null);
+                          generateCover.mutate(job);
+                        }}
+                      >
+                        {generateCover.isPending &&
+                        generateCover.variables?.id === job.id
+                          ? "生成封面中…"
+                          : "生成封面"}
+                      </button>
+                      {coverJob && (
+                        <span className="flex max-w-full flex-col gap-0.5 text-xs">
+                          <span
+                            className={
+                              coverJob.status === "failed"
+                                ? "text-coral-600"
+                                : coverJob.status === "succeeded"
+                                  ? "text-brand-600"
+                                  : "text-ink-500"
+                            }
+                          >
+                            {coverJobStatusText(coverJob)}
+                          </span>
+                          {coverJob.status === "succeeded" && (
+                            <span className="text-ink-500">
+                              封面已挂到该内容，生成草稿时将自动上传为封面素材
+                            </span>
+                          )}
+                          {coverJob.status === "failed" && (
+                            <span className="text-ink-500">
+                              可重新点击「生成封面」重试
+                            </span>
+                          )}
+                        </span>
+                      )}
                     </span>
                   )}
                   {canWrite &&

@@ -293,6 +293,11 @@ export interface MediaList {
   items: MediaItem[];
 }
 
+export interface ImagegenStatus {
+  configured: boolean;
+  model: string | null;
+}
+
 export interface MediaJob {
   id: string;
   project_id: string;

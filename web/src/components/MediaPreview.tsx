@@ -97,7 +97,7 @@ export default function MediaPreview({ projectId, path, title }: Props) {
   if (kind === "image") {
     return (
       <img
-        className="max-h-72 rounded border border-line"
+        className="max-h-64 w-full rounded border border-line object-cover"
         src={url}
         alt={name}
       />

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  COVER_RATIOS,
+  coverButtonDisabled,
   formatBytes,
   formatDuration,
   isMediaJobActive,
@@ -67,6 +69,33 @@ describe("mediaJobStatusLabel", () => {
     expect(mediaJobStatusLabel("succeeded")).toBe("已完成");
     expect(mediaJobStatusLabel("failed")).toBe("生成失败");
     expect(mediaJobStatusLabel("unknown")).toBe("unknown");
+  });
+});
+
+describe("COVER_RATIOS", () => {
+  it("maps the three cover ratio values to their labels", () => {
+    expect(COVER_RATIOS).toHaveLength(3);
+    expect(COVER_RATIOS).toContainEqual({
+      value: "wechat_cover",
+      label: "公众号封面 900×383",
+    });
+    expect(COVER_RATIOS).toContainEqual({
+      value: "xhs_first",
+      label: "小红书首图 1080×1440",
+    });
+    expect(COVER_RATIOS).toContainEqual({
+      value: "video_cover",
+      label: "视频封面 1280×720",
+    });
+  });
+});
+
+describe("coverButtonDisabled", () => {
+  it("is enabled only when imagegen is configured and not pending", () => {
+    expect(coverButtonDisabled(true, false)).toBe(false);
+    expect(coverButtonDisabled(false, true)).toBe(true);
+    expect(coverButtonDisabled(false, false)).toBe(true);
+    expect(coverButtonDisabled(true, true)).toBe(true);
   });
 });
 
