@@ -13,9 +13,14 @@ from app.db import get_session
 from app.errors import AppError
 from app.models.settings import LLMProvider
 from app.models.user import User
-from app.permissions import admin_access
+from app.permissions import admin_access, viewer_access
 from app.security import decrypt_secret, encrypt_secret
 from app.services.audit import record
+from app.services.imagegen import (
+    DEFAULT_IMAGE_BASE_URL,
+    DEFAULT_IMAGE_MODEL,
+    load_imagegen_config,
+)
 from app.services.publish import get_publish_daily_limit, set_publish_daily_limit
 
 router = APIRouter(prefix="/settings", tags=["settings"])
@@ -72,6 +77,41 @@ class ProviderOut(BaseModel):
     api_key_masked: str
     tiers: dict[str, str]
     is_default: bool
+
+
+class ImagegenIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    base_url: str = Field(default=DEFAULT_IMAGE_BASE_URL, max_length=500)
+    api_key: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=8, max_length=512)
+    ]
+    model: str = Field(default=DEFAULT_IMAGE_MODEL, max_length=100)
+
+    @field_validator("base_url")
+    @classmethod
+    def _normalize_base_url(cls, value: str) -> str:
+        value = value.strip().rstrip("/")
+        if not value.startswith(("http://", "https://")):
+            raise ValueError("base_url 必须以 http:// 或 https:// 开头")
+        return value
+
+    @field_validator("api_key")
+    @classmethod
+    def _ensure_ascii_api_key(cls, value: str) -> str:
+        # Fernet 密文长度随 UTF-8 字节数膨胀，非 ASCII 密钥会超出 api_key_enc 容量
+        if not value.isascii():
+            raise ValueError("api_key 只能包含 ASCII 字符")
+        return value
+
+
+class ImagegenOut(BaseModel):
+    configured: bool
+    model: str
+
+
+class ImagegenAdminOut(ImagegenOut):
+    api_key_masked: str
 
 
 def _mask(key: str) -> str:
@@ -227,3 +267,71 @@ async def delete_provider(
     await session.delete(provider)
     await session.commit()
     return Response(status_code=204)
+
+
+@router.get("/imagegen", response_model=ImagegenOut)
+async def read_imagegen_settings(
+    user: User = Depends(viewer_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> ImagegenOut:
+    """图像模型配置状态：登录成员即可查看，绝不返回任何密钥信息。"""
+    config = await load_imagegen_config(session, user.tenant_id)
+    return ImagegenOut(
+        configured=config is not None,
+        model=config.model if config is not None else "",
+    )
+
+
+@router.put("/imagegen", response_model=ImagegenAdminOut)
+async def write_imagegen_settings(
+    payload: ImagegenIn,
+    request: Request,
+    user: User = Depends(admin_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> ImagegenAdminOut:
+    """图像模型配置写入（admin）：每租户 upsert 单行 kind="dashscope"。
+
+    is_default 恒为 False，避免影响 LLM 网关默认提供商选择。
+    """
+    provider = (
+        await session.execute(
+            select(LLMProvider).where(
+                LLMProvider.tenant_id == user.tenant_id,
+                LLMProvider.kind == "dashscope",
+            )
+        )
+    ).scalar_one_or_none()
+    if provider is None:
+        provider = LLMProvider(
+            tenant_id=user.tenant_id,
+            name="dashscope-image",
+            kind="dashscope",
+            base_url=payload.base_url,
+            api_key_enc=encrypt_secret(payload.api_key),
+            tiers={"image": payload.model},
+            is_default=False,
+        )
+        session.add(provider)
+    else:
+        provider.base_url = payload.base_url
+        provider.api_key_enc = encrypt_secret(payload.api_key)
+        provider.tiers = {"image": payload.model}
+        provider.is_default = False
+    await session.flush()
+    # 审计只记录 model 与 base_url，不含密钥明文或密文
+    await record(
+        session,
+        tenant_id=user.tenant_id,
+        action="settings.imagegen.update",
+        actor=user,
+        resource_type="provider",
+        resource_id=str(provider.id),
+        detail={"model": payload.model, "base_url": payload.base_url},
+        request=request,
+    )
+    await session.commit()
+    return ImagegenAdminOut(
+        configured=True,
+        model=payload.model,
+        api_key_masked=_mask(payload.api_key),
+    )
