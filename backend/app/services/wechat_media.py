@@ -41,7 +41,11 @@ _BLOCKED_NETWORKS = [
     )
 ]
 
-_IMG_SRC_RE = re.compile(r'<img\s+src="([^"]+)"')
+# <img> 标签内任意位置、双/单引号的 src 都要命中（tempered dot 防回溯爆炸）
+_IMG_SRC_RE = re.compile(
+    r"""<img\b[^>]*?\bsrc\s*=\s*(?P<q>["'])(?P<src>(?:(?!(?P=q)).)*)(?P=q)""",
+    re.IGNORECASE,
+)
 
 
 def _remote_source_blocked(src: str) -> bool:
@@ -134,7 +138,7 @@ async def replace_body_images(
     html: str,
 ) -> tuple[str, list[str]]:
     """把正文 img src 换成公众号图床 URL；失败保留原图并列入未替换。"""
-    sources = _IMG_SRC_RE.findall(html)
+    sources = [m.group("src") for m in _IMG_SRC_RE.finditer(html)]
     failed: list[str] = []
     cache: dict[str, str] = {}  # sha256 -> wechat url
     mapping: dict[str, str] = {}  # 原 src -> 新 url
@@ -166,7 +170,13 @@ async def replace_body_images(
         cache[digest] = result["url"]
         mapping[src] = result["url"]
 
-    replaced = html
-    for src, url in mapping.items():
-        replaced = replaced.replace(f'src="{src}"', f'src="{url}"')
-    return replaced, failed
+    def _swap_src(match: re.Match) -> str:
+        new_url = mapping.get(match.group("src"))
+        if new_url is None:
+            return match.group(0)
+        quote = match.group("q")
+        old = f"{quote}{match.group('src')}{quote}"
+        new = f"{quote}{new_url}{quote}"
+        return match.group(0).replace(old, new, 1)
+
+    return _IMG_SRC_RE.sub(_swap_src, html), failed

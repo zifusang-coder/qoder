@@ -191,6 +191,25 @@ async def test_replace_body_images_rejects_oversized_download():
 
 
 @respx.mock
+async def test_replace_body_images_matches_src_not_first_single_quotes():
+    # src 不是首个属性且用单引号：也要被识别与替换
+    html = """<p><img alt="a" class="pic" src='https://cdn.example.com/a.png'></p>"""
+    respx.get("https://cdn.example.com/a.png").mock(
+        return_value=Response(200, content=PNG, headers={"Content-Type": "image/png"})
+    )
+    upload = respx.post(MATERIAL_URL).mock(
+        return_value=Response(200, json={"media_id": "M1", "url": IMG_URL})
+    )
+    async with httpx.AsyncClient() as client:
+        new_html, failed = await replace_body_images(
+            client, "T0", FakeStorage({}), "p1", html
+        )
+    assert failed == []
+    assert upload.call_count == 1
+    assert new_html == f"""<p><img alt="a" class="pic" src='{IMG_URL}'></p>"""
+
+
+@respx.mock
 async def test_replace_body_images_accepts_missing_content_type():
     # 部分 CDN 不回 Content-Type：视为可接受
     html = '<p><img src="https://cdn.example.com/a.png" alt="x"></p>'
