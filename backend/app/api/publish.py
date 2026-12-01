@@ -17,6 +17,7 @@ from app.models.user import User
 from app.permissions import admin_access, editor_access, has_role, viewer_access
 from app.publish.adapters import adapter_for
 from app.publish.base import Platform, PublishConfigError, PublishError
+from app.publish.credentials import load_credential
 from app.publish.export import MANUAL_EXPORT_PLATFORMS, ExportAdapter
 from app.publish.registry import (
     CAP_AUTO,
@@ -96,6 +97,12 @@ class ActionIn(BaseModel):
 
     action: Annotated[str, StringConstraints(min_length=1, max_length=32)]
     note: Annotated[str, StringConstraints(max_length=500)] = ""
+
+
+class WechatDraftIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    theme_id: uuid.UUID | None = None
 
 
 class JobOut(BaseModel):
@@ -761,3 +768,124 @@ async def act_on_job(
         request=request,
     )
     return await _job_out(session, job)
+
+
+@router.post("/jobs/{job_id}/wechat-draft", response_model=JobOut)
+async def create_wechat_draft(
+    job_id: str,
+    payload: WechatDraftIn,
+    request: Request,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+    storage: StorageBackend = Depends(get_storage),  # noqa: B008
+) -> JobOut:
+    import httpx
+
+    from app.models.wechat import WechatTheme
+    from app.publish.wechat import WeChatMPAdapter
+    from app.services.wechat_media import replace_body_images, upload_image
+    from app.services.wechat_metrics import stable_access_token
+    from app.services.wechat_render import render_wechat_html
+
+    job = await _owned_job(session, job_id, user)
+    if job.platform != "wechat":
+        raise AppError("platform_mismatch", "仅公众号任务支持一键草稿", 409)
+    version = (
+        await session.execute(
+            select(ContentVersion).where(
+                ContentVersion.content_id == job.content_id,
+                ContentVersion.version == job.content_version,
+                ContentVersion.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if version is None or not version.body.strip():
+        raise AppError("empty_content", "发布版本不存在或正文为空", 409)
+    content = (
+        await session.execute(
+            select(Content).where(
+                Content.id == job.content_id, Content.tenant_id == user.tenant_id
+            )
+        )
+    ).scalar_one_or_none()
+    if content is None:
+        raise AppError("not_found", "内容不存在", 404)
+
+    tokens: dict = {}
+    if payload.theme_id is not None:
+        theme = (
+            await session.execute(
+                select(WechatTheme).where(
+                    WechatTheme.id == payload.theme_id,
+                    WechatTheme.tenant_id == user.tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if theme is None:
+            raise AppError("not_found", "主题不存在", 404)
+        tokens = theme.tokens if isinstance(theme.tokens, dict) else {}
+
+    if job.account_id is None:
+        raise AppError("account_missing", "请先选择并授权发布账号", 409)
+    account = (
+        await session.execute(
+            select(PlatformAccount).where(
+                PlatformAccount.id == job.account_id,
+                PlatformAccount.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if account is None or account.status != "active":
+        raise AppError("account_inactive", "账号已停用", 409)
+
+    html = render_wechat_html(version.body, tokens)
+    cover_path = version.meta.get("cover") if isinstance(version.meta, dict) else None
+
+    adapter = WeChatMPAdapter()
+    try:
+        creds = load_credential(account, ("app_id", "app_secret"), label="公众号")
+        async with httpx.AsyncClient() as client:
+            token = await stable_access_token(client, creds)
+            html, _failed = await replace_body_images(
+                client, token, storage, str(content.project_id), html
+            )
+            if isinstance(cover_path, str) and cover_path:
+                data = storage.read_bytes(str(content.project_id), cover_path)
+                uploaded = await upload_image(
+                    client, token, filename="cover.png", data=data
+                )
+                thumb_media_id = uploaded["media_id"]
+            else:
+                meta = account.meta if isinstance(account.meta, dict) else {}
+                thumb = meta.get("thumb_media_id")
+                if not isinstance(thumb, str) or not thumb.strip():
+                    raise PublishConfigError(
+                        "公众号草稿需要封面图，请上传封面或配置 thumb_media_id"
+                    )
+                thumb_media_id = thumb.strip()
+        media_id = await adapter.create_draft(
+            creds=creds,
+            title=version.title,
+            html_body=html,
+            thumb_media_id=thumb_media_id,
+            account=account,
+        )
+    except PublishConfigError as exc:
+        raise AppError("account_misconfigured", str(exc), 409) from exc
+    except PublishError as exc:
+        raise AppError("publish_failed", str(exc), 502) from exc
+
+    job.external_id = media_id
+    await session.commit()
+    await record_best_effort(
+        session,
+        tenant_id=user.tenant_id,
+        action="publish.wechat.draft",
+        actor=user,
+        resource_type="publish_job",
+        resource_id=str(job.id),
+        detail={"theme": str(payload.theme_id) if payload.theme_id else "builtin"},
+        request=request,
+    )
+    await session.refresh(job)
+    return _out(job, content.kind)

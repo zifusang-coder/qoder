@@ -90,43 +90,39 @@ class WeChatMPAdapter:
         text = re.sub(r"<[^>]+>", "", content)
         return html.unescape(text).strip()[:MAX_DIGEST]
 
-    def _article(
-        self, account: PlatformAccount, title: str, body: str
-    ) -> dict[str, Any]:
-        html_body = markdown.markdown(body, extensions=["extra", "sane_lists"])
-        meta = account.meta if isinstance(account.meta, dict) else {}
+    def _article_meta(self, account: PlatformAccount) -> dict:
+        return account.meta if isinstance(account.meta, dict) else {}
+
+    def _html_body(self, body: str) -> str:
+        return markdown.markdown(body, extensions=["extra", "sane_lists"])
+
+    async def create_draft(
+        self,
+        *,
+        creds: dict[str, str],
+        title: str,
+        html_body: str,
+        thumb_media_id: str,
+        account: PlatformAccount | None = None,
+    ) -> str:
+        """上传指定 HTML 正文并创建公众号草稿，返回 media_id。"""
+        meta = (
+            self._article_meta(account)
+            if account is not None
+            else {}
+        )
         author = meta.get("author", "")
-        thumb = meta.get("thumb_media_id")
-        if not isinstance(thumb, str) or not thumb.strip():
-            raise PublishConfigError(
-                "公众号草稿需要封面图 thumb_media_id，请在账号设置中配置"
-            )
         article: dict[str, Any] = {
             "title": title.strip()[:MAX_TITLE] or "未命名",
             "author": author if isinstance(author, str) else "",
             "digest": self._digest(html_body),
             "content": html_body,
-            "thumb_media_id": thumb.strip(),
+            "thumb_media_id": thumb_media_id,
             "need_open_comment": self._meta_int(meta, "need_open_comment"),
             "only_fans_can_comment": self._meta_int(
                 meta, "only_fans_can_comment"
             ),
         }
-        return article
-
-    async def publish(
-        self,
-        *,
-        account: PlatformAccount,
-        content: PublishContent,
-        storage: "StorageBackend",
-    ) -> PublishResult:
-        if content.kind != "article":
-            raise PublishConfigError("公众号仅支持图文内容")
-        creds = load_credential(
-            account, ("app_id", "app_secret"), label="公众号"
-        )
-        article = self._article(account, content.title, content.body)
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
             token = await self._token(client, creds)
             data = await self._post(
@@ -142,4 +138,32 @@ class WeChatMPAdapter:
         media_id = data.get("media_id")
         if not isinstance(media_id, str) or not media_id:
             raise PublishError("公众号草稿创建失败：缺少 media_id")
-        return PublishResult(external_id=media_id, raw=data)
+        return media_id
+
+    async def publish(
+        self,
+        *,
+        account: PlatformAccount,
+        content: PublishContent,
+        storage: "StorageBackend",
+    ) -> PublishResult:
+        if content.kind != "article":
+            raise PublishConfigError("公众号仅支持图文内容")
+        creds = load_credential(
+            account, ("app_id", "app_secret"), label="公众号"
+        )
+        html_body = self._html_body(content.body)
+        meta = self._article_meta(account)
+        thumb = meta.get("thumb_media_id")
+        if not isinstance(thumb, str) or not thumb.strip():
+            raise PublishConfigError(
+                "公众号草稿需要封面图 thumb_media_id，请在账号设置中配置"
+            )
+        media_id = await self.create_draft(
+            creds=creds,
+            title=content.title,
+            html_body=html_body,
+            thumb_media_id=thumb.strip(),
+            account=account,
+        )
+        return PublishResult(external_id=media_id)
