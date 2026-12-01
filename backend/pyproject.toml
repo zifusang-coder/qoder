@@ -30,6 +30,8 @@ dependencies = [
 [project.optional-dependencies]
 s3 = ["boto3>=1.35"]
 media = ["edge-tts>=7.0"]
+# publisher-bot（bot/）浏览器自动化发布；fastapi/uvicorn/httpx 已是核心依赖
+bot = ["playwright>=1.49"]
 
 [dependency-groups]
 dev = ["pytest>=8.3", "pytest-asyncio>=0.24", "respx>=0.21", "ruff>=0.6"]

@@ -77,6 +77,9 @@ class Settings(BaseSettings):
     # 可选聚合热榜源（如 RSSHub）：配置 URL 后启用，token 以 Bearer 头携带
     trends_aggregator_url: str = ""
     trends_aggregator_token: str = ""
+    # 发布机器人（publisher-bot）服务：api/worker 经 BOT_URL 调用，BOT_TOKEN 为 Bearer 令牌
+    bot_url: str = "http://127.0.0.1:8090"
+    bot_token: str = ""
 
     @model_validator(mode="after")
     def _reject_dev_secrets_outside_dev(self) -> "Settings":
