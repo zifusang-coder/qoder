@@ -64,13 +64,14 @@ def wrap(text: str, font, width: int) -> list[str]:
 
 
 def resolve_output_dir(raw_dir: str) -> Path:
+    raw_root = os.environ.get("OUTPUTS_DIR")
     if raw_dir:
         target = Path(raw_dir)
         if not target.is_absolute():
-            base = Path(os.environ.get("OUTPUTS_DIR") or os.getcwd())
-            target = base / target
+            if not raw_root:
+                fail("output_dir 为相对路径且未设置 OUTPUTS_DIR 环境变量")
+            target = Path(raw_root) / target
     else:
-        raw_root = os.environ.get("OUTPUTS_DIR")
         if not raw_root:
             fail("缺少 output_dir 且未设置 OUTPUTS_DIR 环境变量")
         target = Path(raw_root) / "imagegen" / uuid.uuid4().hex
@@ -78,16 +79,26 @@ def resolve_output_dir(raw_dir: str) -> Path:
     return target
 
 
-def draw_bottom_gradient(overlay: Image.Image) -> None:
-    """底部渐变遮罩：高约 H*0.30，自下而上 黑(60%) → 透明。"""
+def draw_bottom_gradient(overlay: Image.Image, gradient_h: int) -> None:
+    """底部渐变遮罩：自下而上 黑(60%) → 透明，高度不小于 H*0.30 且覆盖文字区域。"""
     width, height = overlay.size
-    gradient_h = max(1, int(height * 0.30))
-    step_values = [int(255 * 0.60 * (1 - row / gradient_h)) for row in range(gradient_h)]
+    gradient_h = max(1, min(gradient_h, height))
+    step_values = [int(255 * 0.60 * (row / gradient_h)) for row in range(gradient_h)]
     mask = Image.new("L", (1, gradient_h))
     mask.putdata(step_values)
     mask = mask.resize((width, gradient_h))
     black = Image.new("RGBA", (width, gradient_h), (0, 0, 0, 255))
     overlay.paste(black, (0, height - gradient_h), mask)
+
+
+def clamp_line(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> str:
+    """按实测宽度截断单行文本，超出部分以省略号收尾。"""
+    if draw.textlength(text, font=font) <= max_width:
+        return text
+    trimmed = text
+    while trimmed and draw.textlength(trimmed + "…", font=font) > max_width:
+        trimmed = trimmed[:-1]
+    return trimmed + "…"
 
 
 def render_cover(base_path: Path, ratio: str, title: str, subtitle: str) -> Image.Image:
@@ -97,7 +108,6 @@ def render_cover(base_path: Path, ratio: str, title: str, subtitle: str) -> Imag
 
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    draw_bottom_gradient(overlay)
 
     pad = max(48, width // 20)
     title_size = width // 16 if ratio == "wechat_cover" else width // 18
@@ -122,17 +132,26 @@ def render_cover(base_path: Path, ratio: str, title: str, subtitle: str) -> Imag
         subtitle_line_height = int(subtitle_size * 1.3)
         subtitle_y = height - reserve - subtitle_line_height
         title_bottom = subtitle_y - int(title_size * 0.30)
-        draw.text(
-            (pad, subtitle_y),
-            subtitle[:40],
-            font=subtitle_font,
-            fill=(255, 255, 255, int(255 * 0.80)),
-        )
+        subtitle_text = clamp_line(draw, subtitle, subtitle_font, width - pad * 2)
     else:
+        subtitle_text = ""
         title_bottom = height - reserve
 
     title_lines = wrap(title, title_font, width - pad * 2)[:2]
     title_top = title_bottom - title_line_height * len(title_lines)
+
+    # 渐变遮罩必须先于文字 paste（否则会覆盖已绘制的文字像素），
+    # 且高度需覆盖整个文字堆栈，保证标题/副标题落在遮罩内。
+    gradient_h = max(int(height * 0.30), height - title_top + pad // 2)
+    draw_bottom_gradient(overlay, gradient_h)
+
+    if subtitle_text:
+        draw.text(
+            (pad, subtitle_y),
+            subtitle_text,
+            font=subtitle_font,
+            fill=(255, 255, 255, int(255 * 0.80)),
+        )
     for index, line in enumerate(title_lines):
         draw.text(
             (pad, title_top + index * title_line_height),
