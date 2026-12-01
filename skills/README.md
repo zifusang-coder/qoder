@@ -35,8 +35,11 @@ skills/<skill-id>/
 | 技能 | 输入 | 输出 | 运行依赖 |
 | --- | --- | --- | --- |
 | `xhs-cards` | `title`、`body`、`output_dir`；可选 `theme`（`warm`/`fresh`/`dark`）、`max_cards`（2–9，默认 6） | JSON：`{path, count, cards:[{index, path}]}`，每张 1080×1440 PNG | Pillow + 中文字体（生产镜像已装 `fonts-noto-cjk`） |
+| `cover-image` | `title`（必填，≤60）、`subtitle?`（≤80）、`style`（默认 杂志简约）、`ratio`（`wechat_cover` 900×383 / `xhs_first` 1080×1440 / `video_cover` 1280×720） | JSON：`files[].path`，PNG 像素与所选比例精确匹配 | DashScope 图像模型（租户设置页配置）+ Pillow + 中文字体 |
 
 `xhs-cards` 由 LLM 生成卡片文案，后处理脚本 `scripts/render_cards.py` 负责排版渲染；`output_dir` 必须位于 `OUTPUTS_DIR` 内，否则脚本拒绝执行。缺少中文字体时脚本会回退到系统字体并在 stderr 报警，卡片仍可生成但字形可能与预期不同。
+
+`cover-image` 前置条件是租户 admin 在设置页配置「图像模型」（`GET/PUT /api/settings/imagegen`，密钥只写不读，不新增环境变量）；执行器先调用 DashScope `wanx2.1-t2i-turbo` 生成底图，再由 `scripts/render_cover.py` 重采样到目标尺寸并叠加标题、副标题与品牌角标。计费维度 `media.images`（按生成次数计量，非计费项）。失败错误码与处置建议见 [docs/ops.md §5.1](../docs/ops.md#51-ai-封面cover-image)。
 
 ## 新增技能检查清单
 

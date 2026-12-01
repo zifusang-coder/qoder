@@ -46,7 +46,7 @@ make worker
 等价于 `cd backend && uv run arq app.worker.WorkerSettings`。worker 负责：
 
 - 每分钟扫描 `approved` 且到期的发布任务并执行（公众号图文、抖音视频、头条视频）；执行前对账卡在 `publishing` 的陈旧任务。
-- 消费 `process_media_job`，执行短视频/配音生成。
+- 消费 `process_media_job`，执行短视频/配音/AI 封面生成。
 - 消费 `run_agent_job` / `run_workflow_job`，执行 Agent、协作团队与工作流运行。
 - 每分钟对账心跳超时的运行；每天 03:15 归档过期审计日志。
 
@@ -122,9 +122,9 @@ EMBEDDING_MODEL=text-embedding-v3
 
 画像上下文注入片段包含账号名、定位、受众、语气、禁区、目标、重点平台与栏目（`content_pillars`）；栏目随技能、对话、助理调用技能与媒体任务进入提示词，工作流 Agent 节点与团队运行时通过 `profile.*` 工具读取画像；前端在画像页维护并按逗号分隔解析。
 
-## 5. 媒体生成（短视频 / 口播配音）
+## 5. 媒体生成（短视频 / 口播配音 / AI 封面）
 
-内置 `short-video` 与 `tts-voiceover` 两个媒体技能：前者由 LLM 生成分镜文案，用 Pillow 渲染卡片、ffmpeg 合成竖屏 MP4，可选 edge-tts 配音与 SRT 字幕；后者清洗口播文本后生成 MP3 与 SRT。渲染结果由项目媒体接口导入项目存储（`media/<run_id>/`），并创建 `video`/`audio` 类型的内容与版本。
+内置 `short-video`、`tts-voiceover` 与 `cover-image` 三个媒体技能：`short-video` 由 LLM 生成分镜文案，用 Pillow 渲染卡片、ffmpeg 合成竖屏 MP4，可选 edge-tts 配音与 SRT 字幕；`tts-voiceover` 清洗口播文本后生成 MP3 与 SRT；`cover-image` 用 DashScope 图像模型生成封面底图并叠加标题、副标题与品牌角标（见 5.1）。渲染结果由项目媒体接口导入项目存储（`media/<run_id>/`），并创建 `video`/`audio`/`image` 类型的内容与版本。
 
 前置依赖：
 
@@ -137,6 +137,8 @@ EMBEDDING_MODEL=text-embedding-v3
 ```text
 POST /api/projects/{project_id}/media/short-video        # 202，返回媒体任务
 POST /api/projects/{project_id}/media/tts-voiceover      # 202，返回媒体任务
+POST /api/projects/{project_id}/media/cover-image        # 202，AI 封面（见 5.1）
+POST /api/publish/jobs/{job_id}/cover                    # 202，为发布任务内容生成封面
 GET  /api/projects/{project_id}/media/jobs/{job_id}      # 查询任务状态
 GET  /api/projects/{project_id}/media/jobs/{job_id}/stream   # SSE 快照，终态关闭
 POST /api/projects/{project_id}/media/jobs/{job_id}/retry
@@ -151,6 +153,28 @@ GET  /api/projects/{project_id}/files/preview?path=media/<run_id>/video.mp4
 预览接口按扩展名白名单返回 `video/mp4`、`audio/mpeg`、图片或纯文本，响应带 `Content-Disposition: inline` 与 `X-Content-Type-Options: nosniff`。前端不能给 `<video>` 直接加 Bearer 头，因此媒体预览组件的流程是：先用带鉴权的 `fetchBlob` 取回二进制，再以 Object URL 播放；组件卸载时释放 URL。
 
 生成请求字段：`topic`（短视频必填）或 `text`（配音必填）、`title`、`platform`、`duration_seconds`（8–180）、`voice`、`voice_name`、`theme`、`rate`、`instructions`。任务失败会记录结构化 `error_code`（如 `llm_rate_limited`、`llm_unavailable`），不会落库半成品。`tts-voiceover` 在 LLM 清洗失败时会降级为直接使用原始口播稿合成，音频元数据标记 `llm_fallback`，前端展示黄色提示。
+
+### 5.1 AI 封面（cover-image）
+
+`cover-image` 生成封面图：执行器调用 DashScope 图像模型（默认 `wanx2.1-t2i-turbo`）按比例生成底图，再由后处理脚本 `scripts/render_cover.py` 用 Pillow 精确重采样到目标像素并叠加标题、副标题与品牌角标。
+
+- **输入**：`title`（必填，≤60 字符）、`subtitle?`（≤80）、`style`（画面风格，默认 杂志简约）、`ratio` ∈ `wechat_cover`（900×383，公众号封面）/ `xhs_first`（1080×1440，小红书首图）/ `video_cover`（1280×720，视频封面）。
+- **输出**：`files[].path`（PNG，像素与所选比例精确匹配）；产物随媒体任务导入项目存储并创建 `image` 类型内容与版本。
+- **入口**：项目媒体页「AI 封面」（`POST /api/projects/{project_id}/media/cover-image`）与发布页公众号任务的「生成封面」（`POST /api/publish/jobs/{job_id}/cover`，取内容标题前 60 字符，成功后封面回链内容当前版本 `meta.cover`）；「生成公众号草稿」会把它自动上传为封面素材并携带 `thumb_media_id`。
+- **前置配置**：租户 admin 在「设置」页的「图像模型」卡片配置（`GET/PUT /api/settings/imagegen`；写需要 admin，读只返回 `configured` 与 `model`，密钥只写不读，落库加密）。配置存数据库（`llm_providers` 表 `kind=dashscope` 单行），**本功能不引入任何新环境变量**。
+- **计费**：按 `cover-image` 媒体任务次数计量，计费维度 `media.images`（「AI 封面生成」，单位 次），为非计费项——只在账单明细中展示用量，不参与超额计费。
+
+**错误码与处置**（均为终态错误码；提交阶段仅网络错误与上游 5xx 自动重试，重试 2 次指数退避，4xx 一律终态不再重试）：
+
+| 错误码 | 含义 | 处置建议 |
+| --- | --- | --- |
+| `image_not_configured` | 租户未配置图像模型（或密钥无法解密） | 设置页「图像模型」配置 DashScope Key 后重试 |
+| `image_quota_exceeded` | DashScope 额度耗尽或被限流（429/Throttling/AllocationQuota） | 等待限流窗口或充值额度后重试 |
+| `image_content_rejected` | 内容审核拒绝（上游 `DataInspectionFailed` / `IPInfringementSuspect`） | 人工调整标题/副标题/风格后重新发起；**系统不自动重试，避免反复烧额度** |
+| `image_timeout` | 生图任务轮询或下载超时（默认 180 秒） | 直接重试通常可恢复；持续超时再排查网络 |
+| `image_request_failed` | 上游请求失败（网络不可达、5xx 重试后仍失败、任务异常终止等） | 查看后端日志中 DashScope 错误码与 request_id 后再决定重试 |
+
+任务失败时前端展示错误码与可读信息并提供重试按钮；与短视频/配音一致，媒体任务走 arq 后台执行 + SSE 订阅，不会落库半成品。
 
 ## 6. AI 助理与 Agent 运行时（第 1 层）
 
