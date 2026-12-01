@@ -225,6 +225,10 @@ async def apply_action(
         raise ValueError(f"不允许修改的字段：{', '.join(sorted(unknown))}")
     _validate_fields(pending)
     job = await _locked_job(session, job_id, tenant_id)
+    # published 的 cancel 边仅服务于浏览器任务 bot 自动取消收敛（bot_state=awaiting_confirm）；
+    # 已真正发布的任务不允许账面取消
+    if action == "cancel" and job.status == "published" and job.bot_state != "awaiting_confirm":
+        raise InvalidTransition("已发布的任务不允许取消")
     if action == "publish":
         content = (
             await session.execute(

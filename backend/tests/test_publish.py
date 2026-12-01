@@ -1265,3 +1265,29 @@ async def test_job_out_includes_content_kind(client):
 
     listed = await client.get("/api/publish/jobs")
     assert listed.json()["items"][0]["content_kind"] == "article"
+
+
+async def _drive_to_published(client, db_session, job_id):
+    await _advance_to_approved(client, db_session, job_id)
+    await _system_act(db_session, job_id, "publish")
+    await _system_act(db_session, job_id, "succeed")
+
+
+async def test_cancel_rejected_for_published_non_browser_job(client, db_session):
+    content = await _create_content(client)
+    job_id = (await _create_job(client, content["id"])).json()["id"]
+    await _drive_to_published(client, db_session, job_id)
+    with pytest.raises(InvalidTransition):
+        await apply_action(db_session, uuid.UUID(job_id), "cancel", tenant_id=DEFAULT_TENANT_ID)
+
+
+async def test_cancel_allowed_for_published_awaiting_confirm(client, db_session):
+    content = await _create_content(client)
+    job_id = (await _create_job(client, content["id"])).json()["id"]
+    await _drive_to_published(client, db_session, job_id)
+    job = await _stored_job(db_session, job_id)
+    job.bot_state = "awaiting_confirm"
+    db_session.add(job)
+    await db_session.commit()
+    cancelled = await apply_action(db_session, uuid.UUID(job_id), "cancel", tenant_id=DEFAULT_TENANT_ID)
+    assert cancelled.status == "cancelled"
