@@ -206,6 +206,51 @@ async def test_imagegen_corrupt_ciphertext_reports_unconfigured(client, db_sessi
     assert corrupt not in resp.text
 
 
+async def test_imagegen_row_hidden_from_providers_api(client, db_session):
+    # kind="dashscope" 行是图像模型配置，不属于 LLM 提供商管理面
+    resp = await client.put("/api/settings/imagegen", json=PAYLOAD)
+    assert resp.status_code == 200
+
+    row = (await db_session.execute(select(LLMProvider))).scalar_one()
+    assert row.kind == "dashscope"
+
+    listed = await client.get("/api/settings/providers")
+    assert listed.status_code == 200
+    assert listed.json() == []
+
+    # 删除提供商接口不可触达该行：404 且配置仍在
+    deleted = await client.delete(f"/api/settings/providers/{row.id}")
+    assert deleted.status_code == 404
+    assert (
+        await db_session.execute(select(LLMProvider))
+    ).scalar_one() is not None
+
+    config = await load_imagegen_config(db_session, DEFAULT_TENANT_ID)
+    assert config is not None
+    assert config.api_key == SECRET_KEY
+
+
+async def test_imagegen_put_survives_duplicate_rows(client, db_session):
+    # 并发 PUT 双写遗留两行 dashscope 时，再次 PUT 不得 500（MultipleResultsFound）
+    for i in range(2):
+        db_session.add(
+            LLMProvider(
+                tenant_id=DEFAULT_TENANT_ID,
+                name="dashscope-image",
+                kind="dashscope",
+                base_url="https://dashscope.aliyuncs.com",
+                api_key_enc=encrypt_secret(f"sk-dup-{i:04d}"),
+                tiers={"image": "wanx2.1-t2i-turbo"},
+                is_default=False,
+            )
+        )
+    await db_session.commit()
+
+    resp = await client.put("/api/settings/imagegen", json=PAYLOAD)
+    assert resp.status_code == 200
+    assert resp.json()["model"] == "wanx2.1-t2i-plus"
+
+
 async def test_load_imagegen_config_missing_returns_none(db_session):
     config = await load_imagegen_config(db_session, DEFAULT_TENANT_ID)
     assert config is None

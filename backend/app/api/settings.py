@@ -181,7 +181,11 @@ async def list_providers(
     rows = (
         await session.execute(
             select(LLMProvider)
-            .where(LLMProvider.tenant_id == user.tenant_id)
+            .where(
+                LLMProvider.tenant_id == user.tenant_id,
+                # kind="dashscope" 是图像模型配置行，不属于 LLM 提供商管理面
+                LLMProvider.kind != "dashscope",
+            )
             .order_by(LLMProvider.created_at, LLMProvider.id)
         )
     ).scalars()
@@ -250,6 +254,8 @@ async def delete_provider(
             select(LLMProvider).where(
                 LLMProvider.id == parsed_id,
                 LLMProvider.tenant_id == user.tenant_id,
+                # 图像模型配置行不允许经由提供商删除接口移除
+                LLMProvider.kind != "dashscope",
             )
         )
     ).scalar_one_or_none()
@@ -295,10 +301,15 @@ async def write_imagegen_settings(
     """
     provider = (
         await session.execute(
-            select(LLMProvider).where(
+            select(LLMProvider)
+            .where(
                 LLMProvider.tenant_id == user.tenant_id,
                 LLMProvider.kind == "dashscope",
             )
+            # 与 load_imagegen_config 读取口径一致：排序取首行，
+            # 防御并发 PUT 双写残留多行导致 MultipleResultsFound
+            .order_by(LLMProvider.created_at, LLMProvider.id)
+            .limit(1)
         )
     ).scalar_one_or_none()
     if provider is None:

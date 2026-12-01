@@ -190,6 +190,92 @@ async def test_generate_image_retries_server_error(db_session, tenant_id, config
     assert result["width"] == 1280
 
 
+async def test_generate_image_retries_submit_timeout(
+    db_session, tenant_id, configured_imagegen
+):
+    # 提交首次超时（TimeoutException 是 RequestError 子类）：应走重试循环而非终态 image_timeout
+    calls = {"submit": 0, "poll": 0, "download": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if SUBMIT_PATH in str(request.url.path):
+            calls["submit"] += 1
+            if calls["submit"] == 1:
+                raise httpx.ReadTimeout("提交请求超时")
+            return httpx.Response(
+                200, json={"output": {"task_id": "t1", "task_status": "PENDING"}}
+            )
+        if "/api/v1/tasks/" in str(request.url.path):
+            calls["poll"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "output": {
+                        "task_id": "t1",
+                        "task_status": "SUCCEEDED",
+                        "results": [{"url": RESULT_URL}],
+                    }
+                },
+            )
+        calls["download"] += 1
+        return httpx.Response(200, content=_png_bytes(64, 40))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await generate_image(
+            "中国山水",
+            size=(900, 383),
+            session=db_session,
+            tenant_id=tenant_id,
+            client=client,
+            poll_interval=0,
+            backoff=_no_backoff,
+        )
+    assert calls == {"submit": 2, "poll": 1, "download": 1}
+    assert result["width"] == 900
+
+
+async def test_generate_image_tolerates_transient_poll_error(
+    db_session, tenant_id, configured_imagegen
+):
+    # 轮询中一次连接重置不应终止已消耗生成额度的任务
+    calls = {"submit": 0, "poll": 0, "download": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if SUBMIT_PATH in str(request.url.path):
+            calls["submit"] += 1
+            return httpx.Response(
+                200, json={"output": {"task_id": "t1", "task_status": "PENDING"}}
+            )
+        if "/api/v1/tasks/" in str(request.url.path):
+            calls["poll"] += 1
+            if calls["poll"] == 1:
+                raise httpx.ConnectError("连接被重置")
+            return httpx.Response(
+                200,
+                json={
+                    "output": {
+                        "task_id": "t1",
+                        "task_status": "SUCCEEDED",
+                        "results": [{"url": RESULT_URL}],
+                    }
+                },
+            )
+        calls["download"] += 1
+        return httpx.Response(200, content=_png_bytes(64, 40))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await generate_image(
+            "中国山水",
+            size=(900, 383),
+            session=db_session,
+            tenant_id=tenant_id,
+            client=client,
+            poll_interval=0,
+            backoff=_no_backoff,
+        )
+    assert calls == {"submit": 1, "poll": 2, "download": 1}
+    assert result["width"] == 900
+
+
 async def test_generate_image_not_configured(db_session, tenant_id):
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda r: httpx.Response(500))

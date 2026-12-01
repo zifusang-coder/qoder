@@ -166,9 +166,9 @@ async def _submit_task(
     for attempt in range(retries + 1):
         try:
             response = await client.post(url, headers=headers, json=payload)
-        except httpx.TimeoutException as exc:
-            raise _timeout("图像生成请求超时") from exc
         except httpx.RequestError as exc:
+            # 超时（TimeoutException 是 RequestError 子类）与网络错误同样走重试；
+            # image_timeout 仅保留给轮询预算耗尽的场景
             if attempt < retries:
                 await backoff(0.5 * (2**attempt))
                 continue
@@ -230,10 +230,19 @@ async def _poll_task(
     while True:
         try:
             response = await client.get(url, headers=headers)
-        except httpx.TimeoutException as exc:
-            raise _timeout() from exc
         except httpx.RequestError as exc:
-            raise _request_failed("图像服务暂时不可用") from exc
+            # 轮询期间的单次请求超时/网络抖动是瞬态：任务已消耗一次生成额度，
+            # 继续轮询直至整体 deadline；只有预算耗尽才判 image_timeout
+            logger.warning(
+                "imagegen poll transient error task_id=%s error=%s", task_id, exc
+            )
+            if time.monotonic() >= deadline:
+                raise _timeout() from exc
+            if poll_interval > 0:
+                await asyncio.sleep(poll_interval)
+            else:
+                await asyncio.sleep(0)
+            continue
         try:
             body = response.json()
         except ValueError as exc:
@@ -283,7 +292,9 @@ async def _download_image(
     if parsed.scheme != "https" or not host.endswith(_ALLOWED_DOWNLOAD_SUFFIX):
         raise _request_failed("图片下载地址不被允许")
     try:
-        async with client.stream("GET", url) as response:
+        async with client.stream(
+            "GET", url, follow_redirects=False, timeout=_REQUEST_TIMEOUT
+        ) as response:
             if response.status_code != 200:
                 raise _request_failed("图片下载失败")
             chunks: list[bytes] = []
