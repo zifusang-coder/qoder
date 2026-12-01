@@ -1,6 +1,7 @@
 import re
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import httpx
 import respx
@@ -8,8 +9,10 @@ from sqlalchemy import select
 
 from app import worker
 from app.models.topic import TopicIdea, TrendItem, TrendWatch
+from app.services import trends as trends_module
 from app.services.trends import (
     TrendRecord,
+    fetch_all_sources,
     fetch_trends,
     match_watches,
     parse_weibo,
@@ -18,8 +21,138 @@ from app.services.trends import (
 )
 
 WEIBO = "https://weibo.com/ajax/side/hotSearch"
+WEIBO_MOBILE = (
+    "https://m.weibo.cn/api/container/getIndex"
+    "?containerid=106003type%3D25%26t%3D3%26filter_hot%3D1"
+)
 ZHIHU = "https://www.zhihu.com/api/v3/feed/topstory/hot-lists/total?limit=50"
+ZHIHU_FALLBACK = "https://api.zhihu.com/topstory/hot-list?limit=50"
 TOUTIAO = "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc"
+
+WEIBO_MOBILE_PAYLOAD = {
+    "data": {"cards": [{"card_group": [{"desc": "热搜词", "scheme": "https://m.weibo.cn/1"}]}]}
+}
+
+NOW = datetime.now(UTC)
+
+
+async def _no_sleep(_seconds: float) -> None:
+    pass
+
+
+@respx.mock
+async def test_fetch_all_sources_falls_back_to_second_candidate():
+    # 主端点 403，备用移动端点成功：来源整体 ok，endpoint_index==1
+    respx.get(WEIBO).mock(return_value=httpx.Response(403))
+    respx.get(url__startswith="https://m.weibo.cn/").mock(
+        return_value=httpx.Response(200, json=WEIBO_MOBILE_PAYLOAD)
+    )
+    respx.get(ZHIHU).mock(
+        return_value=httpx.Response(
+            200, json={"data": [{"target": {"id": 42, "title": "知乎热榜"}, "detail_text": "1"}]}
+        )
+    )
+    respx.get(TOUTIAO).mock(
+        return_value=httpx.Response(
+            200, json={"data": [{"Title": "头条热榜", "Url": "https://t/1", "HotValue": "9"}]},
+        )
+    )
+
+    outcomes = await fetch_all_sources(None, now=NOW, backoff=_no_sleep)
+
+    weibo = next(o for o in outcomes if o.platform == "weibo")
+    assert weibo.ok
+    assert weibo.endpoint_index == 1
+    assert weibo.records
+    assert weibo.records[0].title == "热搜词"
+    assert {o.platform for o in outcomes} == {"weibo", "zhihu", "toutiao"}
+
+
+@respx.mock
+async def test_fetch_all_sources_reports_failure_without_raising():
+    # 全部端点 403：每来源 ok=False、error_code 含状态码，互不影响
+    respx.get(url__regex=r"weibo|zhihu|toutiao|m\.weibo").mock(
+        return_value=httpx.Response(403)
+    )
+
+    outcomes = await fetch_all_sources(None, now=NOW, backoff=_no_sleep)
+
+    assert all((not o.ok) for o in outcomes)
+    assert all(not o.records for o in outcomes)
+    assert "403" in outcomes[0].error_code
+    for outcome in outcomes:
+        assert "HTTPStatusError" in outcome.error_code
+
+
+@respx.mock
+async def test_weibo_cookie_sent_when_configured(monkeypatch):
+    # 配置 trends_weibo_cookie 后微博请求带 Cookie；知乎未配置则不带
+    fake_settings = SimpleNamespace(
+        trends_weibo_cookie="SUB=weibo-session", trends_zhihu_cookie=""
+    )
+    monkeypatch.setattr(trends_module, "get_settings", lambda: fake_settings)
+    weibo_route = respx.get(WEIBO).mock(
+        return_value=httpx.Response(
+            200, json={"data": {"realtime": [{"word": "微博热榜", "num": 100}]}}
+        )
+    )
+    zhihu_route = respx.get(ZHIHU).mock(
+        return_value=httpx.Response(
+            200, json={"data": [{"target": {"id": 42, "title": "知乎热榜"}, "detail_text": "1"}]}
+        )
+    )
+    respx.get(TOUTIAO).mock(
+        return_value=httpx.Response(
+            200, json={"data": [{"Title": "头条热榜", "Url": "https://t/1", "HotValue": "9"}]},
+        )
+    )
+
+    outcomes = await fetch_all_sources(None, now=NOW, backoff=_no_sleep)
+
+    assert all(o.ok for o in outcomes)
+    weibo_request = weibo_route.calls.last.request
+    assert weibo_request.headers["Cookie"] == "SUB=weibo-session"
+    assert weibo_request.headers["Referer"] == "https://weibo.com/"
+    assert "Cookie" not in zhihu_route.calls.last.request.headers
+
+
+@respx.mock
+async def test_fetch_all_sources_survives_completely_unmocked_network():
+    # 网络层异常（如连接失败）也不会抛出，error_code 只含异常类型名
+    outcomes = await fetch_all_sources(None, now=NOW, backoff=_no_sleep)
+
+    assert all((not o.ok) for o in outcomes)
+    assert all(o.error_code for o in outcomes)
+
+
+@respx.mock
+async def test_fetch_trends_falls_back_to_mobile_endpoint():
+    # fetch_trends 兼容层：主端点 403 时仍能拿到移动端解析出的记录
+    respx.get(url__regex=r"weibo\.com/ajax").mock(return_value=httpx.Response(403))
+    respx.get(url__startswith="https://m.weibo.cn/").mock(
+        return_value=httpx.Response(200, json=WEIBO_MOBILE_PAYLOAD)
+    )
+
+    records = await fetch_trends(backoff=_no_sleep)
+
+    assert [(r.platform, r.title) for r in records] == [("weibo", "热搜词")]
+
+
+def test_parse_weibo_mobile_uses_desc_and_scheme():
+    records = trends_module.parse_weibo_mobile(WEIBO_MOBILE_PAYLOAD)
+
+    assert len(records) == 1
+    record = records[0]
+    assert record.platform == "weibo"
+    assert record.title == "热搜词"
+    assert record.url == "https://m.weibo.cn/1"
+    assert record.heat is None
+    assert record.rank == 1
+
+
+def test_parse_weibo_mobile_empty_payload_returns_empty_list():
+    assert trends_module.parse_weibo_mobile({"data": {"cards": []}}) == []
+    assert trends_module.parse_weibo_mobile({}) == []
 
 
 @respx.mock
@@ -73,7 +206,7 @@ async def test_fetch_trends_survives_one_broken_source():
         )
     )
 
-    records = await fetch_trends()
+    records = await fetch_trends(backoff=_no_sleep)
 
     assert [(r.platform, r.title) for r in records] == [
         ("weibo", "微博热榜"),

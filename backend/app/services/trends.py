@@ -1,4 +1,6 @@
+import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from urllib.parse import quote
@@ -8,18 +10,16 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.models.tenant import Tenant
 from app.models.topic import TopicIdea, TrendItem, TrendWatch
 
 logger = logging.getLogger(__name__)
 
-USER_AGENT = "Mozilla/5.0 (compatible; newmedia-trend/0.1)"
+USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 TIMEOUT = httpx.Timeout(10.0)
-SOURCES = {
-    "weibo": "https://weibo.com/ajax/side/hotSearch",
-    "zhihu": "https://www.zhihu.com/api/v3/feed/topstory/hot-lists/total?limit=50",
-    "toutiao": "https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc",
-}
+
+ParserFunc = Callable[[dict], list["TrendRecord"]]
 
 
 @dataclass(frozen=True)
@@ -30,6 +30,17 @@ class TrendRecord:
     url: str = ""
     heat: float | None = None
     rank: int | None = None
+
+
+@dataclass(frozen=True)
+class TrendSourceOutcome:
+    """单来源一次抓取的结果（含失败，便于健康度统计）。"""
+
+    platform: str
+    records: list[TrendRecord]
+    ok: bool
+    error_code: str
+    endpoint_index: int
 
 
 def _heat(value: object) -> float | None:
@@ -84,6 +95,34 @@ def parse_weibo(payload: dict) -> list[TrendRecord]:
     return records
 
 
+def parse_weibo_mobile(payload: dict) -> list[TrendRecord]:
+    """微博移动端容器接口：cards -> card_group，desc 即热搜词，scheme 即跳转链接。
+
+    解析不到任何条目时返回空列表，用于触发候选端点回退。
+    """
+    records: list[TrendRecord] = []
+    rank = 0
+    for card in (payload.get("data") or {}).get("cards") or []:
+        for item in card.get("card_group") or []:
+            desc = str(item.get("desc") or "").strip()
+            if not desc:
+                continue
+            rank += 1
+            records.append(
+                TrendRecord(
+                    platform="weibo",
+                    external_id=_external_id("weibo", desc),
+                    title=desc[:300],
+                    url=str(item.get("scheme") or card.get("scheme") or "")[:500],
+                    heat=None,
+                    rank=rank,
+                )
+            )
+            if len(records) >= 100:
+                return records
+    return records
+
+
 def parse_zhihu(payload: dict) -> list[TrendRecord]:
     records: list[TrendRecord] = []
     for index, item in enumerate(payload.get("data") or [], 1):
@@ -135,24 +174,132 @@ def parse_toutiao(payload: dict) -> list[TrendRecord]:
 
 PARSERS = {"weibo": parse_weibo, "zhihu": parse_zhihu, "toutiao": parse_toutiao}
 
+# 每来源多端点候选：(url, parser)。候选顺序尝试；HTTP 200 且解析出非空记录才算该候选成功。
+SOURCE_CANDIDATES: dict[str, list[tuple[str, ParserFunc]]] = {
+    "weibo": [
+        ("https://weibo.com/ajax/side/hotSearch", parse_weibo),
+        (
+            "https://m.weibo.cn/api/container/getIndex?containerid=106003type%3D25%26t%3D3%26filter_hot%3D1",
+            parse_weibo_mobile,
+        ),
+    ],
+    "zhihu": [
+        ("https://www.zhihu.com/api/v3/feed/topstory/hot-lists/total?limit=50", parse_zhihu),
+        ("https://api.zhihu.com/topstory/hot-list?limit=50", parse_zhihu),
+    ],
+    "toutiao": [
+        ("https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc", parse_toutiao)
+    ],
+}
 
-async def fetch_trends(client: httpx.AsyncClient | None = None) -> list[TrendRecord]:
-    owns = client is None
-    client = client or httpx.AsyncClient(
-        headers={"User-Agent": USER_AGENT}, timeout=TIMEOUT
-    )
-    records: list[TrendRecord] = []
-    try:
-        for platform, url in SOURCES.items():
+SOURCE_HEADERS = {
+    "weibo": {
+        "User-Agent": USER_AGENT,
+        "Referer": "https://weibo.com/",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+    },
+    "zhihu": {
+        "User-Agent": USER_AGENT,
+        "Referer": "https://www.zhihu.com/hot",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+    },
+    "toutiao": {
+        "User-Agent": USER_AGENT,
+        "Referer": "https://www.toutiao.com/",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+    },
+}
+
+_SOURCE_COOKIES = {"weibo": "trends_weibo_cookie", "zhihu": "trends_zhihu_cookie"}
+
+
+def _source_headers(platform: str) -> dict[str, str]:
+    headers = dict(SOURCE_HEADERS[platform])
+    cookie_field = _SOURCE_COOKIES.get(platform)
+    if cookie_field:
+        cookie = getattr(get_settings(), cookie_field, "").strip()
+        if cookie:
+            headers["Cookie"] = cookie
+    return headers
+
+
+def _error_code(exc: Exception) -> str:
+    """只含异常类型名与 HTTP 状态码，绝不携带请求头/Cookie 内容。"""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTPStatusError:{exc.response.status_code}"
+    return type(exc).__name__
+
+
+async def _fetch_one_source(
+    client: httpx.AsyncClient,
+    platform: str,
+    *,
+    now: datetime | None = None,
+    retries: int = 2,
+    backoff: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> TrendSourceOutcome:
+    """顺序尝试候选端点；每个候选最多重试 2 次（指数退避 0.5s、1s）。
+
+    HTTP 200 且解析出非空记录即该来源成功；全部候选失败返回 ok=False 的 outcome。
+    """
+    del now  # 接口预留：健康度任务将按抓取时刻统计
+    candidates = SOURCE_CANDIDATES[platform]
+    headers = _source_headers(platform)
+    error_code = "NoCandidates"
+    endpoint_index = -1
+    for endpoint_index, (url, parser) in enumerate(candidates):
+        for attempt in range(retries + 1):
             try:
-                response = await client.get(url)
+                response = await client.get(url, headers=headers)
                 response.raise_for_status()
-                records.extend(PARSERS[platform](response.json()))
-            except Exception:  # 单源失败不阻断其他源
-                logger.warning("趋势源抓取失败 platform=%s", platform, exc_info=True)
+                records = parser(response.json())
+            except Exception as exc:  # noqa: BLE001 - 任意网络/解析异常都归一化为 error_code，绝不外抛
+                error_code = _error_code(exc)
+                if attempt < retries:
+                    await backoff(0.5 * (2**attempt))
+                    continue
+                break  # 重试耗尽，换下一个候选端点
+            if records:
+                return TrendSourceOutcome(platform, records, True, "", endpoint_index)
+            error_code = "EmptyParse"
+            break  # 200 但解析为空，换下一个候选端点
+    logger.warning(
+        "趋势源抓取失败 platform=%s endpoint_index=%d error_code=%s",
+        platform,
+        endpoint_index,
+        error_code,
+    )
+    return TrendSourceOutcome(platform, [], False, error_code, endpoint_index)
+
+
+async def fetch_all_sources(
+    client: httpx.AsyncClient | None = None,
+    now: datetime | None = None,
+    backoff: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> list[TrendSourceOutcome]:
+    """抓取全部来源，返回每来源一个 outcome（含失败来源，records=[]）。"""
+    owns = client is None
+    client = client or httpx.AsyncClient(timeout=TIMEOUT)
+    try:
+        return [
+            await _fetch_one_source(client, platform, now=now, backoff=backoff)
+            for platform in SOURCE_CANDIDATES
+        ]
     finally:
         if owns:
             await client.aclose()
+
+
+async def fetch_trends(
+    client: httpx.AsyncClient | None = None,
+    backoff: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> list[TrendRecord]:
+    """兼容层：拼接所有 ok 来源的记录；失败来源在 outcome 层可见，这里仅静默跳过。"""
+    outcomes = await fetch_all_sources(client, backoff=backoff)
+    records: list[TrendRecord] = []
+    for outcome in outcomes:
+        if outcome.ok:
+            records.extend(outcome.records)
     return records
 
 

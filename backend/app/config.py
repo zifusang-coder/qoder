@@ -71,6 +71,9 @@ class Settings(BaseSettings):
     workflow_approval_ttl_hours: int = 24
     workflow_max_active_runs_per_user: int = 2
     workflow_run_stale_seconds: int = 300
+    # 热榜抓取 Cookie（可选）：微博/知乎主端点需要登录态时注入请求头
+    trends_weibo_cookie: str = ""
+    trends_zhihu_cookie: str = ""
 
     @model_validator(mode="after")
     def _reject_dev_secrets_outside_dev(self) -> "Settings":
