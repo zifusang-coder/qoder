@@ -374,7 +374,7 @@ async def test_confirm_on_confirmed_job_returns_409(client, db_session, bot_env)
 
 @respx.mock
 async def test_execute_rate_limited_after_daily_limit(client, db_session, bot_env):
-    assert get_publish_daily_limit(db_session) == 5
+    assert await get_publish_daily_limit(db_session, DEFAULT_TENANT_ID) == 5
 
     job_id, account_id = await _approved_browser_job(client, db_session)
     account = await db_session.get(PlatformAccount, uuid.UUID(account_id))

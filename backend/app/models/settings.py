@@ -1,7 +1,19 @@
-from sqlalchemy import Boolean, Index, String, text
+from sqlalchemy import Boolean, Index, String, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import JSONType, TenantScoped
+
+
+class SystemSetting(TenantScoped):
+    """租户级 kv 系统设置（如 publish_daily_limit），Task 7 提供读写端点。"""
+
+    __tablename__ = "system_settings"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "key", name="uq_system_settings_tenant_key"),
+    )
+
+    key: Mapped[str] = mapped_column(String(64))
+    value: Mapped[str] = mapped_column(String(200), default="")
 
 
 class LLMProvider(TenantScoped):

@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.errors import AppError
 from app.models.project import Content, ContentVersion
 from app.models.publish import PlatformAccount, PublishEvent, PublishJob
+from app.models.settings import SystemSetting
 from app.publish.adapters import BROWSER_ADAPTER_PLATFORMS
 from app.publish.base import (
     PublishConfigError,
@@ -52,11 +53,26 @@ EXPORT_LEASE_SECONDS = 60
 BROWSER_DAILY_WINDOW = timedelta(hours=24)
 RATE_LIMITED_MESSAGE = "今日发布已达每日上限 {limit} 条，请明天再试"
 DEFAULT_DAILY_LIMIT = 5
+PUBLISH_DAILY_LIMIT_KEY = "publish_daily_limit"
 
 
-def get_publish_daily_limit(session: AsyncSession) -> int:
-    """每日发布上限读取缝隙：暂返回常量，Task 6/7 接入真实设置存储。"""
-    return DEFAULT_DAILY_LIMIT
+async def get_publish_daily_limit(session: AsyncSession, tenant_id: str) -> int:
+    """每日发布上限读取：租户级 SystemSetting，缺省/非法/非正值回落 5。"""
+    setting = (
+        await session.execute(
+            select(SystemSetting).where(
+                SystemSetting.tenant_id == tenant_id,
+                SystemSetting.key == PUBLISH_DAILY_LIMIT_KEY,
+            )
+        )
+    ).scalar_one_or_none()
+    if setting is None:
+        return DEFAULT_DAILY_LIMIT
+    try:
+        limit = int(str(setting.value).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_DAILY_LIMIT
+    return limit if limit >= 1 else DEFAULT_DAILY_LIMIT
 
 
 async def _count_recent_browser_publishes(
@@ -427,7 +443,7 @@ async def execute_job(
 
     browser_platform = job.platform in BROWSER_ADAPTER_PLATFORMS
     if browser_platform:
-        limit = get_publish_daily_limit(session)
+        limit = await get_publish_daily_limit(session, tenant_id)
         published_recently = await _count_recent_browser_publishes(session, account)
         if published_recently >= limit:
             try:
