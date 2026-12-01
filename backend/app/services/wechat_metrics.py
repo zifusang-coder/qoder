@@ -284,7 +284,10 @@ async def refresh_account_metrics(
         if existing is None:
             session.add(AnalyticsUnmatchedArticle(tenant_id=account.tenant_id, **row))
         else:
-            existing.metrics = row["metrics"]
+            # 按日合并：同日覆盖、历史日期保留（totals 是累计快照，整体覆盖）
+            existing_daily = dict(existing.metrics.get("daily") or {})
+            existing_daily.update(row["metrics"]["daily"])
+            existing.metrics = {**row["metrics"], "daily": existing_daily}
             existing.account_id = account.id
     result["unmatched"] = len(unmatched)
     await session.commit()

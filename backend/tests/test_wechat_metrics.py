@@ -270,6 +270,71 @@ async def test_refresh_unmatched_and_dedup(db_session):
 
 
 @respx.mock
+async def test_refresh_unmatched_preserves_daily_history(db_session):
+    account = _account(db_session)
+    await db_session.commit()
+    respx.post(TOKEN_URL).mock(
+        return_value=Response(200, json={"access_token": "T0"})
+    )
+    calls = {"2026-11-26": 0}
+
+    def summary(request):
+        begin = request.url.params["begin_date"]
+        if begin == "2026-11-26":
+            calls[begin] += 1
+            views = 7 if calls[begin] == 1 else 9  # 第二次运行同日取到新值
+            return Response(
+                200,
+                json={
+                    "list": [
+                        {
+                            "ref_date": begin,
+                            "title": "不存在的文章",
+                            "int_page_read_user": views,
+                            "like_user": 0,
+                            "share_user": 0,
+                            "add_to_fav_user": 0,
+                        }
+                    ]
+                },
+            )
+        if begin == "2026-11-25":
+            return Response(
+                200,
+                json={
+                    "list": [
+                        {
+                            "ref_date": begin,
+                            "title": "不存在的文章",
+                            "int_page_read_user": 5,
+                            "like_user": 0,
+                            "share_user": 0,
+                            "add_to_fav_user": 0,
+                        }
+                    ]
+                },
+            )
+        return Response(200, json={"list": []})  # 2026-11-27 无数据
+
+    respx.get(SUMMARY_URL).mock(side_effect=summary)
+    respx.get(TOTAL_URL).mock(return_value=Response(200, json={"list": []}))
+
+    first = await refresh_account_metrics(
+        db_session, account, now=datetime(2026, 11, 27, tzinfo=UTC), days=2
+    )
+    assert first["unmatched"] == 1
+    second = await refresh_account_metrics(
+        db_session, account, now=datetime(2026, 11, 28, tzinfo=UTC), days=2
+    )
+    assert second["unmatched"] == 1
+    rows = (await db_session.execute(select(AnalyticsUnmatchedArticle))).scalars().all()
+    assert len(rows) == 1
+    daily = rows[0].metrics["daily"]
+    assert daily["2026-11-26"]["views"] == 9  # 同日条目被新值覆盖
+    assert daily["2026-11-25"]["views"] == 5  # 早前累积的日期保留
+
+
+@respx.mock
 async def test_refresh_denied_marks_capability(db_session):
     account = _account(db_session)
     await db_session.commit()
