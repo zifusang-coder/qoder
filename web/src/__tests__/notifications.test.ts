@@ -113,7 +113,7 @@ describe("labels and tones", () => {
     const feed: NotificationFeed = {
       items: [
         {
-          id: "trend_source:weibo", kind: "trend_source", source: "topic",
+          id: "trend_source:weibo", kind: "trend_source", source: "trends",
           severity: "error", title: "热榜来源持续失败", detail: "微博 · 连续失败 3 次",
           href: "/topics", created_at: null,
         },
