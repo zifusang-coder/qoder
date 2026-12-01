@@ -31,7 +31,8 @@ async def login_session(platform: str, body: LoginRequest) -> dict:
 @router.get("/sessions/{platform}/login/{session_id}")
 async def poll_login(platform: str, session_id: str) -> dict:
     _require_platform(platform)
-    session = await session_service.poll(session_id)
+    # 校验会话归属平台：跨平台轮询（如小红书会话走快手路径）一律 404
+    session = await session_service.poll(session_id, platform)
     if session is None:
         raise BotHTTPError(404, "session_not_found", f"登录会话 {session_id} 不存在")
     return {"state": session.state, "account_id": session.account_id}
