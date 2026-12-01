@@ -339,7 +339,8 @@ export default function Publish() {
         ),
       ),
     enabled: activeCoverJobs.length > 0,
-    refetchInterval: 2000,
+    // 查询失败（如内容被删导致 404）时停表，避免每 2 秒无限重试。
+    refetchInterval: (query) => (query.state.error ? false : 2000),
   });
   useEffect(() => {
     const updates = coverPoll.data;
@@ -497,6 +498,11 @@ export default function Publish() {
             reschedule.isPending && reschedule.variables?.job.id === job.id;
           const note = feedback?.jobId === job.id ? feedback : null;
           const coverJob = coverJobs[job.id] ?? null;
+          // 轮询查询失败时该任务的最新状态拿不到，停在错误提示而不是「生成中…」。
+          const coverPollFailed =
+            coverJob !== null &&
+            isMediaJobActive(coverJob.status) &&
+            coverPoll.isError;
           const missingAccount =
             capability === "auto_publish" && !job.account_id;
           const accountLabel = job.account_name
@@ -687,14 +693,16 @@ export default function Publish() {
                         <span className="flex max-w-full flex-col gap-0.5 text-xs">
                           <span
                             className={
-                              coverJob.status === "failed"
+                              coverPollFailed || coverJob.status === "failed"
                                 ? "text-coral-600"
                                 : coverJob.status === "succeeded"
                                   ? "text-brand-600"
                                   : "text-ink-500"
                             }
                           >
-                            {coverJobStatusText(coverJob)}
+                            {coverPollFailed
+                              ? "封面生成状态查询失败"
+                              : coverJobStatusText(coverJob)}
                           </span>
                           {coverJob.status === "succeeded" && (
                             <span className="text-ink-500">

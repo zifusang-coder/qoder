@@ -793,7 +793,7 @@ export default function ProjectDetail() {
           )}
           {media.isSuccess && media.data.items.length === 0 && (
             <p className="text-sm text-ink-500">
-              还没有媒体产物，先在左侧生成短视频或配音。
+              还没有媒体产物，先在左侧生成短视频、配音或 AI 封面。
             </p>
           )}
           {media.data?.items.map((item) => {

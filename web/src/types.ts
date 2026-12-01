@@ -295,7 +295,8 @@ export interface MediaList {
 
 export interface ImagegenStatus {
   configured: boolean;
-  model: string | null;
+  // 后端未配置时返回空串（configured 为 false），不会返回 null。
+  model: string;
 }
 
 export interface MediaJob {
