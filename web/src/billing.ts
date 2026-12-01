@@ -142,6 +142,7 @@ export const PLAN_DIMENSIONS: ReadonlyArray<PlanDimension> = [
   { key: "run.workflow", label: "工作流运行", unit: "次", billable: false },
   { key: "media.jobs", label: "媒体任务", unit: "次", billable: false },
   { key: "media.seconds", label: "媒体时长", unit: "秒", billable: false },
+  { key: "media.images", label: "AI 封面生成", unit: "次", billable: false },
 ];
 
 const DIMENSION_LABELS: Record<string, string> = Object.fromEntries(

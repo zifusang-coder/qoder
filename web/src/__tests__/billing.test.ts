@@ -243,8 +243,8 @@ describe("feeBreakdown", () => {
 });
 
 describe("dimension helpers", () => {
-  it("mirrors the backend registry with seven dimensions", () => {
-    expect(PLAN_DIMENSIONS).toHaveLength(7);
+  it("mirrors the backend registry with eight dimensions", () => {
+    expect(PLAN_DIMENSIONS).toHaveLength(8);
     expect(PLAN_DIMENSIONS.map((item) => item.key)).toEqual([
       "llm.prompt_tokens",
       "llm.completion_tokens",
@@ -253,6 +253,7 @@ describe("dimension helpers", () => {
       "run.workflow",
       "media.jobs",
       "media.seconds",
+      "media.images",
     ]);
     expect(
       PLAN_DIMENSIONS.filter((item) => item.billable).map((item) => item.key),
