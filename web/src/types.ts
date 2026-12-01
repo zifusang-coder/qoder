@@ -18,6 +18,7 @@ export interface Profile {
   taboos: string[];
   goals: string[];
   platform_focus: string[];
+  content_pillars: string[];
   is_active: boolean;
 }
 

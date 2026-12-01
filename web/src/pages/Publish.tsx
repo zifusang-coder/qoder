@@ -11,6 +11,11 @@ import {
   specFor,
   usePlatforms,
 } from "../platforms";
+import {
+  needsBodyFetch,
+  previewBodyText,
+  type PreviewBody,
+} from "../publishPreview";
 import { formatTime, toDatetimeLocal, toScheduledAt } from "../schedule";
 import { slotSuggestions } from "../slots";
 import {
@@ -27,6 +32,7 @@ import {
   type JobActionKind,
   type JobList,
   type PrecheckResult,
+  type VersionList,
 } from "../types";
 
 type JobAction = { job: Job; action: JobActionKind; note?: string };
@@ -84,6 +90,9 @@ export default function Publish() {
   const [scheduleOpen, setScheduleOpen] = useState("");
   const [scheduleDraft, setScheduleDraft] = useState("");
   const [previewOpen, setPreviewOpen] = useState("");
+  const [previewBodies, setPreviewBodies] = useState<
+    Record<string, PreviewBody>
+  >({});
   const [cancelingId, setCancelingId] = useState("");
   const [confirmDeleteJob, setConfirmDeleteJob] = useState("");
   const quickSlots = slotSuggestions(new Date()).slice(0, 6);
@@ -214,6 +223,36 @@ export default function Publish() {
       });
     },
   });
+
+  async function togglePreview(job: Job) {
+    const opening = previewOpen !== job.id;
+    setPreviewOpen(opening ? job.id : "");
+    if (!opening || !needsBodyFetch(previewBodies[job.id], job.platform)) return;
+    await loadPreviewBody(job);
+  }
+
+  async function loadPreviewBody(job: Job) {
+    setPreviewBodies((prev) => ({
+      ...prev,
+      [job.id]: { status: "loading", body: "" },
+    }));
+    try {
+      const versions = await api<VersionList>(
+        `/contents/${job.content_id}/versions`,
+      );
+      const latest = [...versions.items].sort((a, b) => b.version - a.version)[0];
+      setPreviewBodies((prev) => ({
+        ...prev,
+        [job.id]: { status: "ok", body: latest?.body ?? "" },
+      }));
+    } catch {
+      // 失败不缓存空正文：保留错误态，展开重试时重新拉取。
+      setPreviewBodies((prev) => ({
+        ...prev,
+        [job.id]: { status: "error", body: "" },
+      }));
+    }
+  }
 
   function toggleSchedule(job: Job) {
     if (scheduleOpen === job.id) {
@@ -406,11 +445,7 @@ export default function Publish() {
                     type="button"
                     className="rounded border border-line px-4 py-2 text-sm text-ink-700 hover:border-brand-300 hover:text-brand-700"
                     aria-expanded={previewOpen === job.id}
-                    onClick={() =>
-                      setPreviewOpen((current) =>
-                        current === job.id ? "" : job.id,
-                      )
-                    }
+                    onClick={() => void togglePreview(job)}
                   >
                     {previewOpen === job.id ? "收起预览" : "预览"}
                   </button>
@@ -486,7 +521,22 @@ export default function Publish() {
               </div>
 
               {previewOpen === job.id && (
-                <div className="mt-4 max-w-md">
+                <div className="mt-4 max-w-md space-y-2">
+                  {previewBodies[job.id]?.status === "loading" && (
+                    <p className="text-sm text-ink-500">加载正文…</p>
+                  )}
+                  {previewBodies[job.id]?.status === "error" && (
+                    <div className="space-y-2">
+                      <InlineError>正文加载失败，请重试</InlineError>
+                      <button
+                        type="button"
+                        className="btn-secondary text-xs"
+                        onClick={() => void loadPreviewBody(job)}
+                      >
+                        重试
+                      </button>
+                    </div>
+                  )}
                   <PlatformPreview
                     platform={job.platform}
                     contentKind={job.content_kind}
@@ -495,6 +545,7 @@ export default function Publish() {
                     cover={job.content_cover}
                     projectId={job.project_id}
                     accountName={job.account_name}
+                    body={previewBodyText(previewBodies[job.id])}
                   />
                 </div>
               )}

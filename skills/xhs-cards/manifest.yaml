@@ -1,0 +1,36 @@
+id: xhs-cards
+name: 小红书卡片组
+version: "0.1.0"
+layer: produce
+description: 把一篇文章拆成 2–9 张小红书卡片图（封面 + 内容卡 + 结尾）
+inputs:
+  type: object
+  required: [title, body, output_dir]
+  properties:
+    title:
+      type: string
+    body:
+      type: string
+    output_dir:
+      type: string
+      description: 项目产物目录，必须位于 outputs 下
+    theme:
+      type: string
+      enum: [warm, fresh, dark]
+      default: warm
+    max_cards:
+      type: integer
+      minimum: 2
+      maximum: 9
+      default: 6
+context:
+  profile: true
+  references: []
+outputs:
+  format: json
+llm:
+  tier: standard
+  temperature: 0.5
+tools: [llm, script]
+postprocess: scripts/render_cards.py
+cost_estimate_tokens: 3000

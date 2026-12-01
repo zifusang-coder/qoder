@@ -26,6 +26,8 @@ PLANNER_TOOLS = (
     "calendar.list",
     "publish.job.get",
     "publish.job.list",
+    "trend.list",
+    "topic.list",
 )
 
 
@@ -74,6 +76,7 @@ ROLES: dict[str, RoleSpec] = {
             "profile.get", "profile.list",
             "skill.run", "media.generate", "media.job.get",
             "platform.capabilities",
+            "topic.create", "topic.promote",
         ),
         budget={"max_steps": 16, "max_tokens": 40000, "max_tool_calls": 10, "max_seconds": 360},
         required=True,

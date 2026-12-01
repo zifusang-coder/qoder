@@ -22,6 +22,7 @@ import Team from "./pages/Team";
 import TeamRoles from "./pages/TeamRoles";
 import TeamRunDetailPage from "./pages/TeamRunDetail";
 import Tenants from "./pages/Tenants";
+import Topics from "./pages/Topics";
 import Workflows from "./pages/Workflows";
 
 const WorkflowEditor = lazy(() => import("./pages/WorkflowEditor"));
@@ -98,6 +99,7 @@ export default function App() {
             }
           />
           <Route path="/profiles" element={<Profiles />} />
+          <Route path="/topics" element={<Topics />} />
           <Route path="/projects" element={<Projects />} />
           <Route path="/projects/:id" element={<ProjectDetail />} />
           <Route path="/accounts" element={<Accounts />} />

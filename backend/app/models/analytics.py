@@ -3,12 +3,14 @@ from datetime import date
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     Date,
     ForeignKey,
     Index,
     String,
     UniqueConstraint,
     Uuid,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -45,3 +47,28 @@ class AnalyticsSnapshot(TenantScoped):
     saves: Mapped[int] = mapped_column(BigInteger, default=0)
     followers_delta: Mapped[int] = mapped_column(BigInteger, default=0)
     raw: Mapped[dict] = mapped_column(JSONType, default=dict)
+
+
+class AnalyticsImportProfile(TenantScoped):
+    __tablename__ = "analytics_import_profiles"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "platform",
+            "name",
+            name="uq_analytics_import_profiles_tenant_platform_name",
+        ),
+        Index(
+            "uq_analytics_import_profiles_tenant_platform_default",
+            "tenant_id",
+            "platform",
+            unique=True,
+            postgresql_where=text("is_default"),
+            sqlite_where=text("is_default"),
+        ),
+    )
+
+    name: Mapped[str] = mapped_column(String(50))
+    platform: Mapped[str] = mapped_column(String(32))
+    mappings: Mapped[dict] = mapped_column(JSONType, default=dict)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False)

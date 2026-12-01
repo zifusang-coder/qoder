@@ -1,5 +1,5 @@
-export type NotificationKind = "approval" | "review" | "failure";
-export type NotificationSeverity = "warn" | "error";
+export type NotificationKind = "approval" | "review" | "failure" | "topic";
+export type NotificationSeverity = "warn" | "error" | "info";
 
 export interface AppNotification {
   id: string;
@@ -21,7 +21,7 @@ export const SEEN_STORAGE_KEY = "newmedia.notifications.seen";
 
 export const EMPTY_FEED: NotificationFeed = {
   items: [],
-  counts: { approval: 0, review: 0, failure: 0 },
+  counts: { approval: 0, review: 0, failure: 0, topic: 0 },
 };
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -29,6 +29,14 @@ const SOURCE_LABELS: Record<string, string> = {
   workflow: "工作流",
   publish: "发布",
   media: "媒体",
+  topic: "选题建议",
+};
+
+const KIND_LABELS: Record<NotificationKind, string> = {
+  approval: "审批",
+  review: "审稿",
+  failure: "失败",
+  topic: "选题建议",
 };
 
 const MINUTE_MS = 60_000;
@@ -38,12 +46,18 @@ const DAY_MS = 24 * HOUR_MS;
 type ReadableStorage = Pick<Storage, "getItem">;
 type WritableStorage = Pick<Storage, "setItem">;
 
+export function kindLabel(kind: NotificationKind): string {
+  return KIND_LABELS[kind];
+}
+
 export function sourceLabel(source: string): string {
   return SOURCE_LABELS[source] ?? source;
 }
 
 export function severityDot(severity: string): string {
-  return severity === "error" ? "bg-coral-500" : "bg-honey-600";
+  if (severity === "error") return "bg-coral-500";
+  if (severity === "info") return "bg-mint-500";
+  return "bg-honey-600";
 }
 
 function parseTime(value: string | null): number | null {

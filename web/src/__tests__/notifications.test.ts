@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   EMPTY_FEED,
+  kindLabel,
   notificationAge,
   readSeenAt,
   severityDot,
@@ -74,17 +75,32 @@ describe("labels and tones", () => {
     expect(sourceLabel("workflow")).toBe("工作流");
     expect(sourceLabel("publish")).toBe("发布");
     expect(sourceLabel("media")).toBe("媒体");
+    expect(sourceLabel("topic")).toBe("选题建议");
     expect(sourceLabel("mystery")).toBe("mystery");
+  });
+
+  it("maps kinds to Chinese labels", () => {
+    expect(kindLabel("approval")).toBe("审批");
+    expect(kindLabel("review")).toBe("审稿");
+    expect(kindLabel("failure")).toBe("失败");
+    expect(kindLabel("topic")).toBe("选题建议");
   });
 
   it("maps severity to pastel status dots", () => {
     expect(severityDot("warn")).toBe("bg-honey-600");
     expect(severityDot("error")).toBe("bg-coral-500");
+    expect(severityDot("info")).toBe("bg-mint-500");
   });
 
   it("ships an empty feed with zeroed counts", () => {
     expect(EMPTY_FEED.items).toEqual([]);
-    expect(EMPTY_FEED.counts).toEqual({ approval: 0, review: 0, failure: 0 });
+    expect(EMPTY_FEED.counts).toEqual({
+      approval: 0,
+      review: 0,
+      failure: 0,
+      topic: 0,
+    });
+    expect(EMPTY_FEED.counts.topic).toBe(0);
   });
 });
 

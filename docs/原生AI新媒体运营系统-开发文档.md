@@ -398,6 +398,9 @@ exported / published: 终态
 
 - 导入:`POST /api/analytics/import`,multipart CSV,5MB 上限;必需列 `content_id / platform / captured_at`;逐行校验租户归属、严格 `YYYY-MM-DD`、ASCII 非负整数、平台与内容一致、拒绝 NUL/控制字符;坏行跳过并返回错误列表(最多 100 条),不中断整批。
 - 幂等:按 `(tenant_id, content_id, platform, captured_at)` 使用方言 `INSERT ... ON CONFLICT DO UPDATE` 批量 upsert,同一日期重复导入覆盖指标与原始行;`upserted` 统计成功处理行数。
+- 导入模板:`GET/POST /api/analytics/import-profiles` 与 `PATCH/DELETE /api/analytics/import-profiles/{id}` 维护「CSV 列 → 指标字段」映射;目标仅限 `content_id|external_id|title|captured_at|views|likes|comments|shares|saves|followers_delta`,必须含 `captured_at` 及 `content_id|external_id|title` 之一,列名不可重复;同一平台仅一个默认模板,名称在租户内同平台唯一。
+- 映射解析:携带 `profile_id` 时表头只校验映射用到的列,缺失报 `CSV 缺少映射列：…`;内容依次尝试 `content_id` → `external_id`(对应 `publish_jobs.external_id`)→ `title`(去空格精确匹配,同名歧义视为找不到),但 `content_id` 非空却无法解析(非法 UUID 或不属于当前租户)时该行直接判失败、不回退到后两者,失败提示「找不到对应内容」;映射后仍走既有校验(含 NUL/控制字符)。
+- 预览与试运行:`POST /api/analytics/import/preview?profile_id=` 只校验不落库,返回 `rows_total/rows_valid/rows_invalid/errors/sample`;`POST /api/analytics/import?profile_id=&dry_run=true` 复用同一解析结果但不写库。
 - 概览:`GET /api/analytics/overview?project_id=`,按租户校验项目;用窗口函数一次取出每个内容的最新快照,合计只累加最新值,并计算互动率 `(点赞+评论+转发+收藏)/阅读`;无数据内容返回 `has_data=false`。
 - 错误语义:缺少/重复列、编码错误、CSV 结构错误 → 422 `invalid_csv`;超限 → 413 `file_too_large`;并发冲突 → 409 `import_conflict`;数值/写入数据错误 → 422 `invalid_data`。
 - 边界:平台维度必须与内容自身平台一致(内容本身即单平台,跨平台内容通过一稿多改生成独立内容);未接入平台官方自动采集。
@@ -432,6 +435,14 @@ exported / published: 终态
 - 连通性自测 + 模型列表拉取(参考 Easel Web 设置页交互)。
 - API Key 使用 Fernet(密钥在环境变量)加密落库,前端只回显掩码。
 
+### 4.9 运行归档与选题清理
+
+- 归档:`POST /api/workflow-runs/{id}/archive` 仅接受终态运行(`succeeded/failed/cancelled`),发起人或 admin/owner 可操作,活跃运行返回 `409 workflow_run_active`;`DELETE /api/workflow-runs/{id}/archive` 取消归档,未归档返回 `409 workflow_run_not_archived`;分别写 `workflow.run.archive` / `workflow.run.unarchive` 审计。
+- 列表与读取:`GET /api/workflows/{id}/runs` 默认只返回未归档运行,`include_archived=true` 返回全部;运行详情、节点记录与审计不受归档影响,始终可读。
+- 不硬删:归档只写 `workflow_runs.archived_at`(迁移新增列),不删除 `workflow_node_runs`、运行结果与审计。
+- 选题清理:工作流运行被取消或因审批驳回而失败时,自动删除本次运行及其 agent 子运行写入、且 `project_id IS NULL` 的选题;`topic_ideas.source_run_id` 标记写入来源,已转项目的选题保留。
+- 审计:清理写 `topic.cleanup`(actor=system),detail 仅含 `deleted` 数量与 `reason`(`cancelled` / `rejected` / `approval_rejected`;工作流层审批或审核节点驳回记 `rejected`,agent 子运行内工具审批驳回记 `approval_rejected`),不含选题正文;无删除时不写审计。
+
 ---
 
 ## 5. 数据模型
@@ -454,6 +465,7 @@ exported / published: 终态
 | `publish_jobs` | id, content_id, platform_account_id, mode, status, scheduled_at, idempotency_key, checks(jsonb) | 发布任务,`checks` 存 precheck 报告 |
 | `publish_receipts` | id, publish_job_id, platform_post_id, url, published_at, raw(jsonb) | 发布回执 |
 | `analytics_snapshots` | id, tenant_id, content_id, platform, captured_at, views/likes/comments/shares/saves/followers_delta(bigint), raw(jsonb) | 指标快照,内容×平台×日期唯一 |
+| `analytics_import_profiles` | id, tenant_id, name, platform, mappings(jsonb), is_default | CSV 列 → 指标字段映射;唯一 `(tenant_id, platform, name)`;部分唯一 `(tenant_id, platform) WHERE is_default` 保证每平台仅一个默认模板 |
 | `skills` | id, skill_id, name, layer, version, manifest(jsonb), enabled | 技能注册表 |
 | `skill_runs` | id, skill_id, skill_version, content_id?, input(jsonb), output(jsonb), prompt_tokens, completion_tokens, cost, status, error, started_at, finished_at | 审计与成本 |
 | `conversations` / `messages` | id, tenant_id, profile_id, title / id, conversation_id, role, content, tool_calls(jsonb) | 对话 |
@@ -487,10 +499,11 @@ exported / published: 终态
 | 项目 | `GET/POST /projects` `GET/PATCH /projects/{id}` `POST /projects/{id}/archive` | |
 | 内容 | `GET/POST /contents` `GET/PATCH /contents/{id}` `POST /contents/{id}/versions` `POST /contents/{id}/repurpose` | 多平台改写 |
 | 技能 | `GET /skills` `POST /skills/{id}/run` `POST /skills/{id}/run/stream`(SSE) `GET /skill-runs` | 执行与审计 |
+| 工作流 | `POST/DELETE /workflow-runs/{id}/archive` `GET /workflows/{id}/runs?include_archived=` | 归档仅限终态运行,发起人或 admin/owner 可操作,活跃运行 409;列表默认隐藏已归档运行 |
 | 对话 | `POST /conversations` `GET /conversations/{id}/messages` `POST /chat/stream`(SSE) | 受控 Agent 入口 |
 | 发布 | `POST /publish/jobs` `GET /publish/jobs` `GET /publish/jobs/{id}` `PATCH /publish/jobs/{id}/schedule` `POST /publish/jobs/{id}/actions` `POST /publish/jobs/{id}/precheck`(Task 1.13 已落地) `POST /publish/jobs/{id}/execute`(Task 1.14 已落地,仅公众号) `POST /publish/jobs/{id}/export`(Task 1.15 已落地,手动导出四平台) | 状态机驱动;precheck 报告写入任务 `checks`;用户动作仅 `approve` / `reject` / `cancel` / `retry`,`submit` 由 precheck 内部调用;执行前先落 `publishing`;到期任务由 arq worker 每分钟扫描执行(Task 1.16 已落地) |
 | 账号 | `GET/POST /accounts` `PATCH/DELETE /accounts/{id}` | 公众号 AppID/Secret 绑定;凭据加密落库、响应仅掩码;DELETE 为软停用 |
-| 归因 | `POST /analytics/import` `GET /analytics/overview`(Task 1.17 已落地) `POST /analytics/contents/{id}/postmortem`(Task 1.18 已落地) | CSV 导入 + 项目概览 + 复盘与画像记忆回写 |
+| 归因 | `POST /analytics/import` `GET /analytics/overview`(Task 1.17 已落地) `POST /analytics/contents/{id}/postmortem`(Task 1.18 已落地) `GET/POST /analytics/import-profiles` `PATCH/DELETE /analytics/import-profiles/{id}` `POST /analytics/import/preview` `POST /analytics/import?profile_id=&dry_run=`(批次 1) | CSV 导入 + 项目概览 + 复盘与画像记忆回写;导入模板、映射预览与试运行 |
 | 日历 | `GET/POST /calendar` `PATCH/DELETE /calendar/{id}` | |
 | 媒体 | `POST /projects/{id}/media/{skill_id}`(202 入队) `GET /projects/{id}/media/jobs/{job_id}` `POST /projects/{id}/media/jobs/{job_id}/retry` `GET /projects/{id}/media` `GET /projects/{id}/files/preview` | 生成走 arq worker;`media_jobs` 记录状态与错误;失败可重试;预览按 MIME 白名单 |
 | 设置 | `GET/PUT /settings/llm-providers` `POST /settings/llm-providers/{id}/test` `GET /settings/models` | 密钥掩码返回 |

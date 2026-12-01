@@ -1,4 +1,4 @@
-export type PreviewLayout = "article" | "video";
+export type PreviewLayout = "article" | "video" | "note";
 
 export interface PreviewStyle {
   layout: PreviewLayout;
@@ -13,6 +13,7 @@ export const PREVIEW_PLATFORMS = [
   "douyin",
   "toutiao",
   "baijiahao",
+  "xiaohongshu",
 ] as const;
 
 const STYLES: Record<string, PreviewStyle> = {
@@ -44,6 +45,13 @@ const STYLES: Record<string, PreviewStyle> = {
     accent: "text-brand-700",
     title: "font-semibold text-ink-900",
   },
+  xiaohongshu: {
+    layout: "note",
+    frame: "border-honey-100 bg-white",
+    header: "bg-honey-50 text-honey-600",
+    accent: "text-honey-600",
+    title: "font-semibold text-ink-900",
+  },
 };
 
 const DEFAULT_STYLE: PreviewStyle = {
@@ -61,4 +69,18 @@ export function previewStyle(platform: string): PreviewStyle {
 export function previewTitle(title: string, platformLabel: string): string {
   const trimmed = title.trim();
   return trimmed || `${platformLabel} · 未命名内容`;
+}
+
+export interface ClipboardEnv {
+  isSecureContext: boolean;
+  clipboard: { write?: unknown } | null | undefined;
+  hasClipboardItem: boolean;
+}
+
+export function clipboardWriteSupported(env: ClipboardEnv): boolean {
+  return (
+    env.isSecureContext &&
+    typeof env.clipboard?.write === "function" &&
+    env.hasClipboardItem
+  );
 }

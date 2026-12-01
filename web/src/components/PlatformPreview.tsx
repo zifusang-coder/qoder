@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
+import DOMPurify from "dompurify";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { fetchBlob } from "../client";
 import { previewApiPath } from "../media";
-import { previewStyle, previewTitle } from "../preview";
+import { clipboardWriteSupported, previewStyle, previewTitle } from "../preview";
 import { platformLabel } from "../types";
+import { markdownToWechat } from "../wechat";
 
 interface Props {
   platform: string;
@@ -12,7 +14,15 @@ interface Props {
   cover: string | null;
   projectId: string;
   accountName: string | null;
+  body?: string;
 }
+
+// Same element whitelist as the C1 wechat sanitizer, plus the styled root
+// <section> that markdownToWechat wraps the article body in.
+const WECHAT_ALLOWED_TAGS = [
+  "section", "h1", "h2", "h3", "p", "ul", "ol", "li", "blockquote", "pre",
+  "code", "strong", "em", "del", "a", "img", "hr", "br",
+];
 
 function useCoverUrl(projectId: string, path: string | null): string {
   const [url, setUrl] = useState("");
@@ -40,6 +50,60 @@ function useCoverUrl(projectId: string, path: string | null): string {
   return url;
 }
 
+function noteBullets(excerpt: string): string[] {
+  const text = excerpt.trim();
+  if (!text) return ["暂无正文"];
+  const lines = text
+    .split(/\n+/)
+    .flatMap((line) => line.match(/[^。！？!?；;]+[。！？!?；;]?/g) ?? [line])
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => (line.length > 24 ? line.slice(0, 24) + "…" : line));
+  return lines.slice(0, 4);
+}
+
+function noteTags(heading: string, label: string): string[] {
+  const keywords = heading
+    .split(/[\s，,、。！？!?·:：|/#]+/)
+    .map((word) => word.trim())
+    .filter((word) => word.length >= 2 && word.length <= 8)
+    .slice(0, 2);
+  return Array.from(new Set([...keywords, label]));
+}
+
+function copyViaExecCommand(html: string): boolean {
+  const holder = document.createElement("div");
+  holder.contentEditable = "true";
+  holder.innerHTML = html;
+  const selection = window.getSelection();
+  const previousRanges: Range[] = [];
+  if (selection) {
+    for (let index = 0; index < selection.rangeCount; index += 1) {
+      previousRanges.push(selection.getRangeAt(index));
+    }
+  }
+  try {
+    document.body.appendChild(holder);
+    const range = document.createRange();
+    range.selectNodeContents(holder);
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    return document.execCommand("copy");
+  } finally {
+    holder.remove();
+    if (selection && previousRanges.length > 0) {
+      try {
+        selection.removeAllRanges();
+        for (const previousRange of previousRanges) {
+          selection.addRange(previousRange);
+        }
+      } catch {
+        // Best effort: restoring the old selection must never mask a copy result.
+      }
+    }
+  }
+}
+
 export default function PlatformPreview({
   platform,
   contentKind,
@@ -48,11 +112,76 @@ export default function PlatformPreview({
   cover,
   projectId,
   accountName,
+  body,
 }: Props) {
   const style = previewStyle(platform);
   const url = useCoverUrl(projectId, cover);
+  const [showWechat, setShowWechat] = useState(false);
+  const [copyState, setCopyState] = useState<
+    "" | "copied" | "failed" | "unsupported"
+  >("");
+  const [showSource, setShowSource] = useState(false);
+  const sourceRef = useRef<HTMLTextAreaElement>(null);
+  const canWriteHtml = clipboardWriteSupported({
+    isSecureContext: typeof window !== "undefined" && window.isSecureContext,
+    clipboard: typeof navigator !== "undefined" ? navigator.clipboard : null,
+    hasClipboardItem: typeof ClipboardItem !== "undefined",
+  });
+  const wechatHtml = useMemo(
+    () => (platform === "wechat" && body ? markdownToWechat(body) : ""),
+    [platform, body],
+  );
+  // R27: sanitize again immediately before each sink, even though C1 already did.
+  const safeHtml = useMemo(
+    () =>
+      platform === "wechat" && wechatHtml
+        ? DOMPurify.sanitize(wechatHtml, {
+            ALLOWED_TAGS: WECHAT_ALLOWED_TAGS,
+            ALLOWED_ATTR: ["href", "src", "alt", "title", "style"],
+          })
+        : "",
+    [platform, wechatHtml],
+  );
   const heading = previewTitle(title, platformLabel(platform));
   const account = accountName || "未关联账号";
+
+  useEffect(() => {
+    setCopyState("");
+  }, [safeHtml]);
+
+  useEffect(() => {
+    if (showSource && sourceRef.current) {
+      sourceRef.current.focus();
+      sourceRef.current.select();
+    }
+  }, [showSource]);
+
+  async function copyWechatHtml() {
+    if (!safeHtml) return;
+    const plain = safeHtml.replace(/<[^>]+>/g, "");
+    if (canWriteHtml) {
+      try {
+        await navigator.clipboard.write([
+          new ClipboardItem({
+            "text/html": new Blob([safeHtml], { type: "text/html" }),
+            "text/plain": new Blob([plain], { type: "text/plain" }),
+          }),
+        ]);
+        setCopyState("copied");
+        return;
+      } catch {
+        // 被拒绝时落到 execCommand 兜底
+      }
+    }
+    let ok = false;
+    try {
+      ok = copyViaExecCommand(safeHtml);
+    } catch {
+      ok = false;
+    }
+    if (ok) setCopyState("copied");
+    else setCopyState(canWriteHtml ? "failed" : "unsupported");
+  }
 
   return (
     <div className="space-y-2">
@@ -87,6 +216,29 @@ export default function PlatformPreview({
               </p>
             </div>
           </div>
+        ) : style.layout === "note" ? (
+          <div className="p-4">
+            <div className="mx-auto flex aspect-[3/4] w-full max-w-60 flex-col gap-2 overflow-hidden rounded-xl border border-honey-100 bg-honey-50/40 p-3">
+              <p className={`line-clamp-3 text-base leading-snug ${style.title}`}>
+                {heading}
+              </p>
+              <ul className="min-h-0 flex-1 list-disc space-y-1 overflow-hidden pl-4 text-xs leading-snug text-ink-700">
+                {noteBullets(excerpt).map((line, index) => (
+                  <li key={`${index}-${line}`}>{line}</li>
+                ))}
+              </ul>
+              <div className="flex flex-wrap gap-1">
+                {noteTags(heading, platformLabel(platform)).map((tag) => (
+                  <span
+                    key={tag}
+                    className={`rounded-full bg-white px-2 py-0.5 text-[10px] ${style.accent}`}
+                  >
+                    #{tag}
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
         ) : (
           <div className="space-y-2 p-4">
             <p className={`text-base leading-snug ${style.title}`}>{heading}</p>
@@ -106,6 +258,73 @@ export default function PlatformPreview({
           </div>
         )}
       </div>
+      {wechatHtml && (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className="btn-secondary text-xs"
+              aria-expanded={showWechat}
+              onClick={() => setShowWechat((value) => !value)}
+            >
+              {showWechat ? "收起排版" : "公众号排版预览"}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary text-xs disabled:cursor-not-allowed disabled:opacity-50"
+              disabled={!safeHtml}
+              onClick={() => void copyWechatHtml()}
+            >
+              复制到公众号
+            </button>
+            <button
+              type="button"
+              className="btn-secondary text-xs"
+              aria-expanded={showSource}
+              onClick={() => setShowSource((value) => !value)}
+            >
+              {showSource ? "隐藏 HTML 源码" : "显示 HTML 源码"}
+            </button>
+            {copyState === "copied" && (
+              <span className="text-xs text-brand-600">已复制</span>
+            )}
+            {copyState === "failed" && (
+              <span className="text-xs text-coral-600">
+                复制失败，请展开排版预览或显示 HTML 源码后手动复制
+              </span>
+            )}
+            {copyState === "unsupported" && (
+              <span className="text-xs text-coral-600">
+                当前环境不支持自动复制，请显示 HTML 源码后手动复制
+              </span>
+            )}
+          </div>
+          {showWechat && safeHtml && (
+            <div
+              className="max-h-80 overflow-y-auto rounded-xl border border-line bg-white p-4"
+              dangerouslySetInnerHTML={{ __html: safeHtml }}
+            />
+          )}
+          {showSource && safeHtml && (
+            <div className="space-y-2">
+              <textarea
+                ref={sourceRef}
+                readOnly
+                className="h-48 w-full rounded-xl border border-line bg-paper p-3 font-mono text-[11px] text-ink-700"
+                value={safeHtml}
+                onFocus={(event) => event.currentTarget.select()}
+              />
+              <button
+                type="button"
+                className="btn-secondary text-xs"
+                onClick={() => sourceRef.current?.select()}
+              >
+                全选文本
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       <p className="text-xs text-ink-500">
         预览按平台版式近似渲染，实际效果以平台客户端为准。
       </p>

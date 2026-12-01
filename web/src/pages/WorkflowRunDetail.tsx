@@ -19,6 +19,7 @@ import type {
 } from "../types/workflow";
 import {
   approvalSourceLabel,
+  canArchiveWorkflowRun,
   canCancelWorkflowRun,
   canDecideWorkflowApproval,
   canResumeWorkflowRun,
@@ -47,6 +48,7 @@ export default function WorkflowRunDetail() {
   const [error, setError] = useState("");
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [confirmArchive, setConfirmArchive] = useState(false);
 
   const detailQuery = useQuery({
     queryKey: ["workflow-run", runId],
@@ -87,6 +89,19 @@ export default function WorkflowRunDetail() {
     mutationFn: () =>
       api<unknown>(`/workflow-runs/${runId}/resume`, { method: "POST" }),
     onSuccess: refresh,
+    onError: (err) => setError(errorText(err)),
+  });
+
+  const archive = useMutation({
+    mutationFn: (archived: boolean) =>
+      api<unknown>(`/workflow-runs/${runId}/archive`, {
+        method: archived ? "POST" : "DELETE",
+      }),
+    onSuccess: () => {
+      setConfirmArchive(false);
+      setError("");
+      refresh();
+    },
     onError: (err) => setError(errorText(err)),
   });
 
@@ -135,6 +150,7 @@ export default function WorkflowRunDetail() {
     : [];
   const canCancel = me ? canCancelWorkflowRun(run, me) : false;
   const canResume = me ? canResumeWorkflowRun(run, me) : false;
+  const canArchive = me ? canArchiveWorkflowRun(run, me) : false;
 
   const byNode = new Map<string, typeof detail.node_runs>();
   for (const item of detail.node_runs) {
@@ -167,6 +183,45 @@ export default function WorkflowRunDetail() {
           >
             取消运行
           </button>
+        )}
+        {canArchive &&
+          (confirmArchive ? (
+            <span className="flex flex-wrap items-center gap-2 rounded border border-coral-100 px-3 py-1.5 text-xs text-coral-600">
+              {run.archived_at
+                ? "取消归档后运行会重新出现在运行列表中"
+                : "归档后运行默认从列表隐藏，审计记录保留"}
+              <button
+                className="rounded bg-coral-600 px-2 py-1 text-xs font-medium text-white hover:bg-coral-700 disabled:opacity-50"
+                disabled={archive.isPending}
+                type="button"
+                onClick={() => archive.mutate(!run.archived_at)}
+              >
+                {archive.isPending
+                  ? "处理中…"
+                  : run.archived_at
+                    ? "确认取消归档"
+                    : "确认归档"}
+              </button>
+              <button
+                className="rounded px-2 py-1 text-xs text-ink-500 hover:text-ink-900"
+                type="button"
+                onClick={() => setConfirmArchive(false)}
+              >
+                取消
+              </button>
+            </span>
+          ) : (
+            <button
+              className="btn-secondary"
+              disabled={archive.isPending}
+              type="button"
+              onClick={() => setConfirmArchive(true)}
+            >
+              {run.archived_at ? "取消归档" : "归档运行"}
+            </button>
+          ))}
+        {run.archived_at && (
+          <span className="badge bg-line text-ink-500">已归档</span>
         )}
         {canResume && (
           <button

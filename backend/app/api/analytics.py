@@ -1,20 +1,28 @@
 import uuid
-from datetime import date
+from datetime import date, datetime
 from typing import Annotated
 
 import jsonschema
 from fastapi import APIRouter, Depends, File, Request, UploadFile
-from pydantic import BaseModel, ConfigDict, StringConstraints
-from sqlalchemy import select
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
 from app.errors import AppError
+from app.models.analytics import AnalyticsImportProfile
 from app.models.project import Content, Project
 from app.models.user import User
 from app.permissions import editor_access, viewer_access
-from app.services.analytics import import_csv, latest_snapshots
+from app.services.analytics import (
+    import_csv,
+    latest_snapshots,
+    preview_csv,
+    validate_mappings,
+)
 from app.services.analytics_insights import collect_insights
+from app.services.audit import record_best_effort
 from app.services.postmortem import generate_postmortem
 from app.skills.manifest import ManifestError
 from app.skills.registry import SkillRegistry, get_registry
@@ -30,6 +38,14 @@ CONTENT_LENGTH_SLACK = 1024 * 1024
 class ImportResult(BaseModel):
     upserted: int
     errors: list[str]
+
+
+class ImportPreviewOut(BaseModel):
+    rows_total: int
+    rows_valid: int
+    rows_invalid: int
+    errors: list[str]
+    sample: list[dict[str, str]]
 
 
 class OverviewItem(BaseModel):
@@ -119,13 +135,34 @@ class PostmortemOut(BaseModel):
     run_id: str
 
 
-@router.post("/import", response_model=ImportResult)
-async def import_analytics(
-    request: Request,
-    file: Annotated[UploadFile, File()],
-    user: User = Depends(editor_access),  # noqa: B008
-    session: AsyncSession = Depends(get_session),  # noqa: B008
-) -> ImportResult:
+class ImportProfileIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=50)
+    platform: str = Field(min_length=1, max_length=32)
+    mappings: dict[str, str]
+    is_default: bool = False
+
+
+class ImportProfilePatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, min_length=1, max_length=50)
+    platform: str | None = Field(default=None, min_length=1, max_length=32)
+    mappings: dict[str, str] | None = None
+    is_default: bool | None = None
+
+
+class ImportProfileOut(BaseModel):
+    id: str
+    name: str
+    platform: str
+    mappings: dict[str, str]
+    is_default: bool
+    created_at: datetime | None
+
+
+async def _read_csv(request: Request, file: UploadFile) -> bytes:
     declared = request.headers.get("content-length")
     if declared is not None:
         try:
@@ -142,8 +179,52 @@ async def import_analytics(
         if size > MAX_CSV_BYTES:
             raise AppError("file_too_large", "CSV 超过 5MB", 413)
         chunks.append(chunk)
-    upserted, errors = await import_csv(session, user, b"".join(chunks))
+    return b"".join(chunks)
+
+
+@router.post("/import", response_model=ImportResult)
+async def import_analytics(
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    profile_id: uuid.UUID | None = None,
+    dry_run: bool = False,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> ImportResult:
+    profile = (
+        await _owned_profile(session, profile_id, user.tenant_id)
+        if profile_id is not None
+        else None
+    )
+    data = await _read_csv(request, file)
+    upserted, errors = await import_csv(
+        session, user, data, profile=profile, dry_run=dry_run
+    )
     return ImportResult(upserted=upserted, errors=errors)
+
+
+@router.post("/import/preview", response_model=ImportPreviewOut)
+async def preview_import(
+    request: Request,
+    file: Annotated[UploadFile, File()],
+    profile_id: uuid.UUID | None = None,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> ImportPreviewOut:
+    profile = (
+        await _owned_profile(session, profile_id, user.tenant_id)
+        if profile_id is not None
+        else None
+    )
+    data = await _read_csv(request, file)
+    parsed = await preview_csv(session, user.tenant_id, data, profile=profile)
+    return ImportPreviewOut(
+        rows_total=parsed.rows_total,
+        rows_valid=parsed.rows_valid,
+        rows_invalid=parsed.rows_total - parsed.rows_valid,
+        errors=parsed.errors,
+        sample=parsed.sample,
+    )
 
 
 async def _require_project(
@@ -160,6 +241,189 @@ async def _require_project(
     if project is None:
         raise AppError("not_found", "项目不存在", 404)
     return project
+
+
+def _profile_out(row: AnalyticsImportProfile) -> ImportProfileOut:
+    return ImportProfileOut(
+        id=str(row.id),
+        name=row.name,
+        platform=row.platform,
+        mappings={str(key): str(value) for key, value in (row.mappings or {}).items()},
+        is_default=row.is_default,
+        created_at=row.created_at,
+    )
+
+
+async def _owned_profile(
+    session: AsyncSession, profile_id: uuid.UUID, tenant_id: str
+) -> AnalyticsImportProfile:
+    row = (
+        await session.execute(
+            select(AnalyticsImportProfile).where(
+                AnalyticsImportProfile.id == profile_id,
+                AnalyticsImportProfile.tenant_id == tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise AppError("not_found", "导入模板不存在", 404)
+    return row
+
+
+async def _clear_default(
+    session: AsyncSession,
+    tenant_id: str,
+    platform: str,
+    keep_id: uuid.UUID | None = None,
+) -> None:
+    stmt = (
+        update(AnalyticsImportProfile)
+        .where(
+            AnalyticsImportProfile.tenant_id == tenant_id,
+            AnalyticsImportProfile.platform == platform,
+            AnalyticsImportProfile.is_default.is_(True),
+        )
+        .values(is_default=False)
+        .execution_options(synchronize_session=False)
+    )
+    if keep_id is not None:
+        stmt = stmt.where(AnalyticsImportProfile.id != keep_id)
+    await session.execute(stmt)
+
+
+@router.get("/import-profiles", response_model=list[ImportProfileOut])
+async def list_import_profiles(
+    user: User = Depends(viewer_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> list[ImportProfileOut]:
+    rows = (
+        await session.execute(
+            select(AnalyticsImportProfile)
+            .where(AnalyticsImportProfile.tenant_id == user.tenant_id)
+            .order_by(
+                AnalyticsImportProfile.created_at.desc(),
+                AnalyticsImportProfile.id.desc(),
+            )
+        )
+    ).scalars().all()
+    return [_profile_out(row) for row in rows]
+
+
+@router.post("/import-profiles", response_model=ImportProfileOut, status_code=201)
+async def create_import_profile(
+    payload: ImportProfileIn,
+    request: Request,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> ImportProfileOut:
+    validate_mappings(payload.mappings)
+    platform = payload.platform.strip()
+    row = AnalyticsImportProfile(
+        tenant_id=user.tenant_id,
+        name=payload.name.strip(),
+        platform=platform,
+        mappings=payload.mappings,
+        is_default=payload.is_default,
+    )
+    if payload.is_default:
+        await _clear_default(session, user.tenant_id, platform)
+    session.add(row)
+    try:
+        await session.flush()
+    except IntegrityError:
+        await session.rollback()
+        raise AppError(
+            "import_profile_conflict", "模板名称重复或默认模板冲突", 409
+        ) from None
+    await session.commit()
+    await record_best_effort(
+        session,
+        tenant_id=user.tenant_id,
+        action="analytics.import_profile.create",
+        actor=user,
+        resource_type="analytics_import_profile",
+        resource_id=str(row.id),
+        detail={"name": row.name, "platform": row.platform},
+        request=request,
+    )
+    await session.refresh(row)
+    return _profile_out(row)
+
+
+@router.patch("/import-profiles/{profile_id}", response_model=ImportProfileOut)
+async def update_import_profile(
+    profile_id: uuid.UUID,
+    payload: ImportProfilePatch,
+    request: Request,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> ImportProfileOut:
+    row = await _owned_profile(session, profile_id, user.tenant_id)
+    target_platform = (
+        payload.platform.strip() if payload.platform is not None else row.platform
+    )
+    target_default = (
+        payload.is_default if payload.is_default is not None else row.is_default
+    )
+    if payload.mappings is not None:
+        validate_mappings(payload.mappings)
+    if target_default:
+        await _clear_default(
+            session, user.tenant_id, target_platform, keep_id=row.id
+        )
+    if payload.mappings is not None:
+        row.mappings = payload.mappings
+    if payload.name is not None:
+        row.name = payload.name.strip()
+    if payload.platform is not None:
+        row.platform = payload.platform.strip()
+    if payload.is_default is not None:
+        row.is_default = payload.is_default
+    try:
+        await session.flush()
+    except IntegrityError:
+        await session.rollback()
+        raise AppError(
+            "import_profile_conflict", "模板名称重复或默认模板冲突", 409
+        ) from None
+    await session.commit()
+    await record_best_effort(
+        session,
+        tenant_id=user.tenant_id,
+        action="analytics.import_profile.update",
+        actor=user,
+        resource_type="analytics_import_profile",
+        resource_id=str(row.id),
+        detail={"name": row.name, "platform": row.platform},
+        request=request,
+    )
+    await session.refresh(row)
+    return _profile_out(row)
+
+
+@router.delete("/import-profiles/{profile_id}", status_code=204)
+async def delete_import_profile(
+    profile_id: uuid.UUID,
+    request: Request,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> None:
+    row = await _owned_profile(session, profile_id, user.tenant_id)
+    name = row.name
+    platform = row.platform
+    await session.delete(row)
+    await session.flush()
+    await session.commit()
+    await record_best_effort(
+        session,
+        tenant_id=user.tenant_id,
+        action="analytics.import_profile.delete",
+        actor=user,
+        resource_type="analytics_import_profile",
+        resource_id=str(profile_id),
+        detail={"name": name, "platform": platform},
+        request=request,
+    )
 
 
 @router.get("/overview", response_model=OverviewOut)

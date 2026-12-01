@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   addNode,
   approvalSourceLabel,
+  canArchiveWorkflowRun,
   canCancelWorkflowRun,
   canDecideWorkflowApproval,
   canDeleteWorkflow,
@@ -87,6 +88,7 @@ function run(overrides: Partial<WorkflowRun> = {}): WorkflowRun {
     created_at: null,
     started_at: null,
     finished_at: null,
+    archived_at: null,
     ...overrides,
   };
 }
@@ -313,6 +315,19 @@ describe("权限助手", () => {
     expect(canResumeWorkflowRun(run({ status: "running" }), editor)).toBe(false);
     expect(
       canResumeWorkflowRun(
+        run({ status: "failed", trigger: "schedule", triggered_by: null }),
+        editor,
+      ),
+    ).toBe(false);
+  });
+
+  it("归档权限：仅终态、发起人或管理员", () => {
+    expect(canArchiveWorkflowRun(run({ status: "succeeded" }), editor)).toBe(true);
+    expect(canArchiveWorkflowRun(run({ status: "cancelled" }), admin)).toBe(true);
+    expect(canArchiveWorkflowRun(run({ status: "succeeded" }), viewer)).toBe(false);
+    expect(canArchiveWorkflowRun(run({ status: "running" }), editor)).toBe(false);
+    expect(
+      canArchiveWorkflowRun(
         run({ status: "failed", trigger: "schedule", triggered_by: null }),
         editor,
       ),

@@ -12,8 +12,8 @@ MARKER_OPEN = "<profile_context>"
 MARKER_CLOSE = "</profile_context>"
 
 
-def _escape(text: str) -> str:
-    return text.replace("<", "‹").replace(">", "›")
+def _escape(text: str | None) -> str:
+    return (text or "").replace("<", "‹").replace(">", "›")
 
 
 def build_profile_block(
@@ -39,6 +39,7 @@ def build_profile_block(
         f"禁区：{'、'.join(_escape(t) for t in (profile.taboos or []))}",
         f"目标：{'、'.join(_escape(g) for g in (profile.goals or []))}",
         f"重点平台：{'、'.join(_escape(p) for p in (profile.platform_focus or []))}",
+        f"栏目：{'、'.join(_escape(p) for p in (profile.content_pillars or []))}",
     ]
     if top:
         lines.append("历史经验：")

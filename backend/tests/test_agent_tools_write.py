@@ -480,6 +480,8 @@ async def test_get_tool_registry_lists_every_tool_once():
         "publish.create_draft_job",
         "publish.precheck",
         "skill.run",
+        "topic.create",
+        "topic.promote",
     }
     assert all(spec.timeout_seconds > 0 for spec in registry.all())
     assert all(spec.input_schema["additionalProperties"] is False for spec in registry.all())

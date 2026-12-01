@@ -26,6 +26,7 @@ from app.api import (
     publish,
     skills,
     tenants,
+    topics,
     workflow_runs,
     workflows,
 )
@@ -102,6 +103,8 @@ app.include_router(api_keys.router, prefix="/api")
 app.include_router(calendar.router, prefix="/api")
 app.include_router(profiles.router, prefix="/api")
 app.include_router(projects.router, prefix="/api")
+app.include_router(topics.trends_router, prefix="/api")
+app.include_router(topics.router, prefix="/api")
 app.include_router(public_api.router, prefix="/api")
 app.include_router(publish.router, prefix="/api")
 app.include_router(skills.router, prefix="/api")

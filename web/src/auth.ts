@@ -47,6 +47,7 @@ export type NavIconKey =
   | "workflow"
   | "chat"
   | "profiles"
+  | "topics"
   | "projects"
   | "accounts"
   | "calendar"
@@ -72,6 +73,7 @@ export const NAV_ITEMS: NavItem[] = [
   { to: "/workflows", label: "工作流", minRole: "editor", group: "ai", icon: "workflow" },
   { to: "/chat", label: "助手", minRole: "editor", group: "ai", icon: "chat" },
   { to: "/profiles", label: "账号画像", minRole: "viewer", group: "content", icon: "profiles" },
+  { to: "/topics", label: "选题", minRole: "viewer", group: "content", icon: "topics" },
   { to: "/projects", label: "项目", minRole: "viewer", group: "content", icon: "projects" },
   { to: "/accounts", label: "发布账号", minRole: "editor", group: "content", icon: "accounts" },
   { to: "/calendar", label: "日历", minRole: "viewer", group: "content", icon: "calendar" },

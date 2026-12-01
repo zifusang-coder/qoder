@@ -5,8 +5,12 @@ from sqlalchemy import func, select
 
 from app.api.analytics import MAX_CSV_BYTES
 from app.config import DEFAULT_TENANT_ID
+from app.deps import get_current_user
+from app.main import app
 from app.models.analytics import AnalyticsSnapshot
 from app.models.project import Content, Project
+from app.models.publish import PublishJob
+from app.models.user import User
 from app.services.analytics import latest_snapshots
 
 OTHER_TENANT = "00000000-0000-0000-0000-000000000002"
@@ -632,4 +636,451 @@ async def test_rejects_declared_oversized_upload(client, db_session):
     response = await _import(client, data)
     assert response.status_code == 413
     assert response.json()["code"] == "file_too_large"
+    assert await _snapshot_count(db_session) == 0
+
+
+def _profile_payload(**overrides):
+    payload = {
+        "name": f"模板-{uuid.uuid4().hex[:6]}",
+        "platform": "wechat",
+        "mappings": {
+            "content_id": "内容ID",
+            "captured_at": "日期",
+            "views": "阅读",
+        },
+    }
+    payload.update(overrides)
+    return payload
+
+
+async def test_import_profile_crud_and_default_switch(client):
+    created = await client.post("/api/analytics/import-profiles", json=_profile_payload(is_default=True))
+    assert created.status_code == 201, created.text
+    first = created.json()
+    assert first["mappings"]["views"] == "阅读"
+    assert first["is_default"] is True
+
+    second = await client.post(
+        "/api/analytics/import-profiles",
+        json=_profile_payload(is_default=True),
+    )
+    assert second.status_code == 201, second.text
+
+    listed = (await client.get("/api/analytics/import-profiles")).json()
+    defaults = [row for row in listed if row["is_default"]]
+    assert len(defaults) == 1
+    assert defaults[0]["id"] == second.json()["id"]
+
+    patched = await client.patch(
+        f"/api/analytics/import-profiles/{second.json()['id']}",
+        json={"name": "改名后的模板"},
+    )
+    assert patched.status_code == 200
+    assert patched.json()["name"] == "改名后的模板"
+
+    removed = await client.delete(
+        f"/api/analytics/import-profiles/{first['id']}"
+    )
+    assert removed.status_code == 204
+    remaining = (await client.get("/api/analytics/import-profiles")).json()
+    assert all(row["id"] != first["id"] for row in remaining)
+
+
+async def test_import_profile_validation(client):
+    bad_target = await client.post(
+        "/api/analytics/import-profiles",
+        json=_profile_payload(mappings={"heat": "热度"}),
+    )
+    assert bad_target.status_code == 422
+    assert bad_target.json()["code"] == "invalid_mappings"
+
+    missing_date = await client.post(
+        "/api/analytics/import-profiles",
+        json=_profile_payload(mappings={"content_id": "内容ID"}),
+    )
+    assert missing_date.status_code == 422
+
+    duplicate_name = await client.post(
+        "/api/analytics/import-profiles",
+        json=_profile_payload(name="重复模板"),
+    )
+    assert duplicate_name.status_code == 201
+    again = await client.post(
+        "/api/analytics/import-profiles",
+        json=_profile_payload(name="重复模板"),
+    )
+    assert again.status_code == 409
+    assert again.json()["code"] == "import_profile_conflict"
+
+
+async def test_import_profile_permissions_and_isolation(client, db_session):
+    viewer = User(
+        id=uuid.uuid4(),
+        tenant_id=DEFAULT_TENANT_ID,
+        email="viewer@local",
+        password_hash="x",
+        display_name="Viewer",
+        role="viewer",
+        is_active=True,
+        must_change_password=False,
+        is_platform_admin=False,
+        token_version=0,
+    )
+    editor = User(
+        id=uuid.uuid4(),
+        tenant_id=DEFAULT_TENANT_ID,
+        email="editor@local",
+        password_hash="x",
+        display_name="Editor",
+        role="editor",
+        is_active=True,
+        must_change_password=False,
+        is_platform_admin=False,
+        token_version=0,
+    )
+    other = User(
+        id=uuid.uuid4(),
+        tenant_id=OTHER_TENANT,
+        email="other@local",
+        password_hash="x",
+        display_name="Other",
+        role="owner",
+        is_active=True,
+        must_change_password=False,
+        is_platform_admin=False,
+        token_version=0,
+    )
+    db_session.add_all([viewer, editor, other])
+    await db_session.commit()
+
+    app.dependency_overrides[get_current_user] = lambda: viewer
+    assert (await client.get("/api/analytics/import-profiles")).status_code == 200
+    forbidden = await client.post("/api/analytics/import-profiles", json=_profile_payload())
+    assert forbidden.status_code == 403
+    forbidden_patch = await client.patch(
+        f"/api/analytics/import-profiles/{uuid.uuid4()}", json={"name": "越权"}
+    )
+    assert forbidden_patch.status_code == 403
+    forbidden_delete = await client.delete(
+        f"/api/analytics/import-profiles/{uuid.uuid4()}"
+    )
+    assert forbidden_delete.status_code == 403
+
+    app.dependency_overrides[get_current_user] = lambda: editor
+    created = await client.post("/api/analytics/import-profiles", json=_profile_payload())
+    assert created.status_code == 201
+    profile_id = created.json()["id"]
+
+    app.dependency_overrides[get_current_user] = lambda: other
+    assert (await client.get("/api/analytics/import-profiles")).json() == []
+    missing = await client.patch(
+        f"/api/analytics/import-profiles/{profile_id}", json={"name": "跨租户"}
+    )
+    assert missing.status_code == 404
+    missing_delete = await client.delete(
+        f"/api/analytics/import-profiles/{profile_id}"
+    )
+    assert missing_delete.status_code == 404
+
+
+async def test_import_profile_persists_when_audit_fails(
+    client, db_session, monkeypatch
+):
+    async def boom(*args, **kwargs):
+        raise RuntimeError("audit down")
+
+    monkeypatch.setattr("app.services.audit.record", boom)
+    created = await client.post(
+        "/api/analytics/import-profiles", json=_profile_payload()
+    )
+    assert created.status_code == 201, created.text
+    # 测试共享同一个 session，请求结束后不会自动提交；显式回滚丢掉
+    # 未提交写入，只有真正 commit 过的业务写才能留存。
+    await db_session.rollback()
+    listed = (await client.get("/api/analytics/import-profiles")).json()
+    assert any(row["id"] == created.json()["id"] for row in listed)
+
+
+PROFILE_HEADER = "文章ID,发布日期,阅读量,点赞数"
+
+
+def _profile_csv(*rows: str, header: str = PROFILE_HEADER) -> bytes:
+    return ("\n".join([header, *rows]) + "\n").encode("utf-8")
+
+
+async def _create_profile(client, mappings):
+    resp = await client.post(
+        "/api/analytics/import-profiles",
+        json={
+            "name": f"映射-{uuid.uuid4().hex[:6]}",
+            "platform": "wechat",
+            "mappings": mappings,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()["id"]
+
+
+async def _create_published_content(
+    client, db_session, *, title="公众号文章", external_id="wx-001"
+):
+    project_id, content_id = await _create_content(client, title=title)
+    job = PublishJob(
+        tenant_id=DEFAULT_TENANT_ID,
+        content_id=uuid.UUID(content_id),
+        content_version=1,
+        platform="wechat",
+        status="published",
+        idempotency_key=uuid.uuid4().hex,
+        external_id=external_id,
+    )
+    db_session.add(job)
+    await db_session.commit()
+    return project_id, content_id
+
+
+async def test_preview_does_not_write_then_import_with_profile(client, db_session):
+    _, content_id = await _create_content(client)
+    profile_id = await _create_profile(
+        client,
+        {
+            "content_id": "文章ID",
+            "captured_at": "发布日期",
+            "views": "阅读量",
+            "likes": "点赞数",
+        },
+    )
+    data = _profile_csv(f"{content_id},2026-11-01,100,5")
+
+    preview = await client.post(
+        f"/api/analytics/import/preview?profile_id={profile_id}",
+        files={"file": ("a.csv", data, "text/csv")},
+    )
+    assert preview.status_code == 200, preview.text
+    body = preview.json()
+    assert body["rows_total"] == 1
+    assert body["rows_valid"] == 1
+    assert body["rows_invalid"] == 0
+    assert body["errors"] == []
+    assert body["sample"][0]["views"] == "100"
+    assert await _snapshot_count(db_session) == 0
+
+    imported = await client.post(
+        f"/api/analytics/import?profile_id={profile_id}",
+        files={"file": ("a.csv", data, "text/csv")},
+    )
+    assert imported.status_code == 200, imported.text
+    assert imported.json() == {"upserted": 1, "errors": []}
+
+
+async def test_profile_resolution_by_external_id_then_title(client, db_session):
+    project_id, content_id = await _create_published_content(
+        client, db_session, title="唯一标题", external_id="wx-777"
+    )
+    ext_profile = await _create_profile(
+        client,
+        {"external_id": "文章ID", "captured_at": "发布日期", "views": "阅读量"},
+    )
+    ext_data = _profile_csv("wx-777,2026-11-02,200")
+    ext_import = await client.post(
+        f"/api/analytics/import?profile_id={ext_profile}",
+        files={"file": ("a.csv", ext_data, "text/csv")},
+    )
+    assert ext_import.json() == {"upserted": 1, "errors": []}
+
+    title_profile = await _create_profile(
+        client,
+        {"title": "标题", "captured_at": "发布日期", "views": "阅读量"},
+    )
+    title_data = "标题,发布日期,阅读量\n唯一标题,2026-11-03,300\n".encode()
+    title_import = await client.post(
+        f"/api/analytics/import?profile_id={title_profile}",
+        files={"file": ("a.csv", title_data, "text/csv")},
+    )
+    assert title_import.json() == {"upserted": 1, "errors": []}
+
+    overview = await _get_overview(client, project_id)
+    item = next(row for row in overview["items"] if row["content_id"] == content_id)
+    assert item["views"] == 300
+
+
+async def test_ambiguous_title_reports_missing_content(client):
+    await _create_content(client, title="同名标题")
+    await _create_content(client, title="同名标题")
+    profile_id = await _create_profile(
+        client,
+        {"title": "标题", "captured_at": "发布日期", "views": "阅读量"},
+    )
+    data = "标题,发布日期,阅读量\n同名标题,2026-11-04,1\n".encode()
+    resp = await client.post(
+        f"/api/analytics/import?profile_id={profile_id}",
+        files={"file": ("a.csv", data, "text/csv")},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["upserted"] == 0
+    assert resp.json()["errors"] == ["第 2 行：找不到对应内容"]
+
+
+async def test_dry_run_and_missing_mapping_column(client, db_session):
+    _, content_id = await _create_content(client)
+    profile_id = await _create_profile(
+        client,
+        {"content_id": "文章ID", "captured_at": "发布日期", "views": "阅读量"},
+    )
+    data = _profile_csv(f"{content_id},2026-11-05,9")
+
+    dry = await client.post(
+        f"/api/analytics/import?profile_id={profile_id}&dry_run=true",
+        files={"file": ("a.csv", data, "text/csv")},
+    )
+    assert dry.status_code == 200
+    assert dry.json() == {"upserted": 1, "errors": []}
+    assert await _snapshot_count(db_session) == 0
+
+    wrong = await client.post(
+        f"/api/analytics/import?profile_id={profile_id}",
+        files={"file": ("b.csv", b"ID,Date\n1,2026-11-05\n", "text/csv")},
+    )
+    assert wrong.status_code == 422
+    assert wrong.json()["code"] == "invalid_csv"
+    assert "映射列" in wrong.json()["message"]
+
+
+async def test_dry_run_without_profile_does_not_write(client, db_session):
+    _, content_id = await _create_content(client)
+    data = _csv(_row(content_id, captured_at="2026-11-05", views=9))
+
+    dry = await client.post(
+        "/api/analytics/import?dry_run=true",
+        files={"file": ("a.csv", data, "text/csv")},
+    )
+    assert dry.status_code == 200
+    assert dry.json() == {"upserted": 1, "errors": []}
+    assert await _snapshot_count(db_session) == 0
+
+    broken = _csv(_row(content_id, captured_at="2026/11/05", views=9))
+    invalid = await client.post(
+        "/api/analytics/import?dry_run=true",
+        files={"file": ("b.csv", broken, "text/csv")},
+    )
+    assert invalid.status_code == 200
+    body = invalid.json()
+    assert body["upserted"] == 0
+    assert body["errors"]
+    assert await _snapshot_count(db_session) == 0
+
+
+async def test_mapping_columns_with_whitespace_are_normalized(client, db_session):
+    _, content_id = await _create_content(client)
+    profile_id = await _create_profile(
+        client,
+        {
+            "content_id": " 文章ID ",
+            "captured_at": " 发布日期 ",
+            "views": " 阅读量 ",
+        },
+    )
+    data = _profile_csv(f"{content_id},2026-11-06,11,2")
+
+    imported = await client.post(
+        f"/api/analytics/import?profile_id={profile_id}",
+        files={"file": ("a.csv", data, "text/csv")},
+    )
+    assert imported.status_code == 200, imported.text
+    assert imported.json() == {"upserted": 1, "errors": []}
+    assert await _snapshot_count(db_session) == 1
+
+    preview = await client.post(
+        f"/api/analytics/import/preview?profile_id={profile_id}",
+        files={"file": ("a.csv", data, "text/csv")},
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["rows_valid"] == 1
+    assert preview.json()["rows_invalid"] == 0
+
+
+async def test_unmapped_column_with_nul_rejected_in_mapping_mode(
+    client, db_session
+):
+    _, content_id = await _create_content(client)
+    profile_id = await _create_profile(
+        client,
+        {"content_id": "文章ID", "captured_at": "发布日期", "views": "阅读量"},
+    )
+    header = "文章ID,发布日期,阅读量,备注"
+    data = f"{header}\n{content_id},2026-11-07,12,ok\x00\n".encode()
+
+    imported = await client.post(
+        f"/api/analytics/import?profile_id={profile_id}",
+        files={"file": ("a.csv", data, "text/csv")},
+    )
+    assert imported.status_code == 200, imported.text
+    body = imported.json()
+    assert body["upserted"] == 0
+    assert body["errors"] == ["第 2 行：字段包含 NUL 字符"]
+    assert await _snapshot_count(db_session) == 0
+
+    preview = await client.post(
+        f"/api/analytics/import/preview?profile_id={profile_id}",
+        files={"file": ("a.csv", data, "text/csv")},
+    )
+    assert preview.status_code == 200, preview.text
+    preview_body = preview.json()
+    assert preview_body["rows_total"] == 1
+    assert preview_body["rows_invalid"] == 1
+    assert preview_body["errors"] == ["第 2 行：字段包含 NUL 字符"]
+
+
+async def test_import_and_preview_permissions_and_isolation(client, db_session):
+    _, content_id = await _create_content(client)
+    profile_id = await _create_profile(
+        client,
+        {"content_id": "文章ID", "captured_at": "发布日期", "views": "阅读量"},
+    )
+    data = _profile_csv(f"{content_id},2026-11-08,13")
+
+    viewer = User(
+        id=uuid.uuid4(),
+        tenant_id=DEFAULT_TENANT_ID,
+        email="viewer-import@local",
+        password_hash="x",
+        display_name="Viewer",
+        role="viewer",
+        is_active=True,
+        must_change_password=False,
+        is_platform_admin=False,
+        token_version=0,
+    )
+    other = User(
+        id=uuid.uuid4(),
+        tenant_id=OTHER_TENANT,
+        email="other-import@local",
+        password_hash="x",
+        display_name="Other",
+        role="owner",
+        is_active=True,
+        must_change_password=False,
+        is_platform_admin=False,
+        token_version=0,
+    )
+    db_session.add_all([viewer, other])
+    await db_session.commit()
+
+    paths = (
+        f"/api/analytics/import?profile_id={profile_id}",
+        f"/api/analytics/import/preview?profile_id={profile_id}",
+    )
+    app.dependency_overrides[get_current_user] = lambda: viewer
+    for path in paths:
+        forbidden = await client.post(
+            path, files={"file": ("a.csv", data, "text/csv")}
+        )
+        assert forbidden.status_code == 403, forbidden.text
+
+    app.dependency_overrides[get_current_user] = lambda: other
+    for path in paths:
+        missing = await client.post(
+            path, files={"file": ("a.csv", data, "text/csv")}
+        )
+        assert missing.status_code == 404, missing.text
     assert await _snapshot_count(db_session) == 0

@@ -60,6 +60,7 @@ from app.services.publish import (
     apply_action,
     execute_job,
 )
+from app.services.trends import sync_trends
 from app.skills.registry import SkillRegistry, get_registry
 from app.storage import StorageBackend, get_storage
 from app.workflow import lifecycle
@@ -1257,6 +1258,32 @@ async def archive_audit_logs(
     return archived
 
 
+async def refresh_trends_job(
+    _ctx: dict | None = None,
+    *,
+    session_factory: Callable[
+        [], AbstractAsyncContextManager[AsyncSession]
+    ] = SessionLocal,
+    now: datetime | None = None,
+) -> dict[str, int] | None:
+    """抓取公开热榜并匹配租户关键词；任何失败只记录，不影响下一次 cron。"""
+    async with session_factory() as session:
+        try:
+            result = await sync_trends(session, now=now)
+        except Exception:
+            logger.exception("趋势抓取失败")
+            await session.rollback()
+            return None
+    if result["inserted"] or result["matched"]:
+        logger.info(
+            "趋势刷新：抓取 %s、新增 %s、匹配选题 %s",
+            result["fetched"],
+            result["inserted"],
+            result["matched"],
+        )
+    return result
+
+
 class WorkerSettings:
     functions: ClassVar[list] = [
         process_media_job,
@@ -1277,6 +1304,7 @@ class WorkerSettings:
             job_id="workflow-reconcile",
         ),
         cron(archive_audit_logs, hour=3, minute=15, job_id="audit-archive"),
+        cron(refresh_trends_job, minute={0, 20, 40}, job_id="trend-refresh"),
     ]
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)
     job_timeout = 600

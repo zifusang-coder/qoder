@@ -34,6 +34,7 @@ from app.worker import (
     reconcile_agent_runs,
     reconcile_stale_publishing,
     reconcile_workflow_runs,
+    refresh_trends_job,
     run_agent_job,
     run_workflow_job,
 )
@@ -875,13 +876,14 @@ def test_worker_settings_wire_cron():
         run_agent_job,
         run_workflow_job,
     ]
-    assert len(WorkerSettings.cron_jobs) == 5
+    assert len(WorkerSettings.cron_jobs) == 6
     (
         publish_cron,
         schedule_cron,
         agent_cron,
         workflow_cron,
         archive_cron,
+        trends_cron,
     ) = WorkerSettings.cron_jobs
     assert publish_cron.job_id == "publish-due-jobs"
     assert publish_cron.coroutine is publish_due_jobs
@@ -909,6 +911,10 @@ def test_worker_settings_wire_cron():
     assert archive_cron.coroutine is archive_audit_logs
     assert archive_cron.hour == 3
     assert archive_cron.minute == 15
+    # 每 20 分钟抓取一次公开热榜并匹配租户关键词
+    assert trends_cron.job_id == "trend-refresh"
+    assert trends_cron.coroutine is refresh_trends_job
+    assert trends_cron.minute == {0, 20, 40}
     assert WorkerSettings.job_timeout == 600
 
 

@@ -53,6 +53,7 @@ from app.models.workflow import (
 )
 from app.services.alerts import report_failure
 from app.services.audit import is_sensitive_key, record_best_effort
+from app.services.topics import audit_cleanup, cleanup_run_topics
 from app.skills.registry import SkillRegistry
 from app.storage import StorageBackend
 from app.workflow import approvals
@@ -958,8 +959,18 @@ async def _agent_failed(
     if code == "approval_rejected":
         node_run.status = "denied"
         node_run.error = message
+        deleted = await cleanup_run_topics(
+            session, run_id=run.id, tenant_id=run.tenant_id
+        )
         await _fail_run(session, run, "approval_rejected", message)
         await session.commit()
+        await audit_cleanup(
+            session,
+            run_id=run.id,
+            tenant_id=run.tenant_id,
+            deleted=deleted,
+            reason="approval_rejected",
+        )
         return "error"
     if code in {"agent_daily_quota_exceeded", "llm_not_configured"}:
         node_run.status = "error"

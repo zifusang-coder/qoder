@@ -11,7 +11,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 # ffmpeg 是短视频/配音技能的后处理依赖；非 root 用户写 /data/outputs
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ffmpeg \
+    && apt-get install -y --no-install-recommends ffmpeg fonts-noto-cjk \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 appuser \
     && mkdir -p /data/outputs \

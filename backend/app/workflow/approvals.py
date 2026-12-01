@@ -17,6 +17,7 @@ from app.config import get_settings
 from app.errors import AppError
 from app.models.agent import AgentApproval, AgentRun, AgentStep
 from app.models.workflow import WorkflowApproval, WorkflowNodeRun, WorkflowRun
+from app.services.topics import audit_cleanup, cleanup_run_topics
 
 APPROVAL_KINDS = frozenset({"tool_confirm", "review"})
 DECISIONS = frozenset({"approve", "reject"})
@@ -389,7 +390,17 @@ async def decide_approval(
     if failed.rowcount == 0:
         await session.rollback()
         raise AppError("workflow_approval_not_pending", "运行状态已变化，无法继续", 409)
+    deleted = await cleanup_run_topics(
+        session, run_id=run.id, tenant_id=run.tenant_id
+    )
     await session.commit()
+    await audit_cleanup(
+        session,
+        run_id=run.id,
+        tenant_id=run.tenant_id,
+        deleted=deleted,
+        reason="rejected",
+    )
     await session.refresh(run)
     await session.refresh(approval)
     return "failed"

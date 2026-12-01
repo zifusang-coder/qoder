@@ -14,7 +14,9 @@ from app.config import get_settings
 from app.llm.tools import ToolCall, ToolTurn
 from app.llm.types import Usage
 from app.models.agent import AgentApproval, AgentRun
+from app.models.audit import AuditLog
 from app.models.base import DEFAULT_TENANT_ID
+from app.models.topic import TopicIdea
 from app.models.user import User
 from app.models.workflow import (
     Workflow,
@@ -342,6 +344,14 @@ async def test_agent_rejected_approval_fails_run(env, db_session):
         == "waiting_approval"
     )
     child = (await children_of(db_session, run))[0]
+    idea = TopicIdea(
+        tenant_id=run.tenant_id,
+        title="待清理选题",
+        status="selected",
+        source_run_id=child.id,
+    )
+    db_session.add(idea)
+    await db_session.commit()
     approval = (
         await db_session.execute(
             select(AgentApproval).where(AgentApproval.run_id == child.id)
@@ -363,6 +373,25 @@ async def test_agent_rejected_approval_fails_run(env, db_session):
         )
     ).scalars().one()
     assert node_run.status == "denied"
+
+    assert (
+        await db_session.execute(select(TopicIdea).where(TopicIdea.id == idea.id))
+    ).scalar_one_or_none() is None
+
+    audits = (
+        (
+            await db_session.execute(
+                select(AuditLog).where(
+                    AuditLog.resource_id == str(run.id),
+                    AuditLog.action == "topic.cleanup",
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(audits) == 1
+    assert audits[0].detail == {"deleted": 1, "reason": "approval_rejected"}
 
 
 async def test_agent_child_failure_retries_with_new_child(env, db_session):

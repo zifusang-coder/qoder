@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { PREVIEW_PLATFORMS, previewStyle, previewTitle } from "../preview";
+import {
+  clipboardWriteSupported,
+  PREVIEW_PLATFORMS,
+  previewStyle,
+  previewTitle,
+} from "../preview";
 
 describe("previewStyle", () => {
   it("renders wechat as a mint article preview", () => {
@@ -29,12 +34,18 @@ describe("previewStyle", () => {
     expect(style.header).toContain("brand");
   });
 
-  it("lists the four featured preview platforms", () => {
+  it("renders xiaohongshu note layout", () => {
+    expect(previewStyle("xiaohongshu").layout).toBe("note");
+    expect(previewStyle("xiaohongshu").frame).toContain("honey");
+  });
+
+  it("lists the five featured preview platforms", () => {
     expect(PREVIEW_PLATFORMS).toEqual([
       "wechat",
       "douyin",
       "toutiao",
       "baijiahao",
+      "xiaohongshu",
     ]);
   });
 });
@@ -46,5 +57,38 @@ describe("previewTitle", () => {
 
   it("falls back to the platform label when the title is blank", () => {
     expect(previewTitle("   ", "公众号")).toBe("公众号 · 未命名内容");
+  });
+});
+
+describe("剪贴板能力判断", () => {
+  it("只有安全上下文 + clipboard.write + ClipboardItem 才算支持", () => {
+    expect(
+      clipboardWriteSupported({
+        isSecureContext: true,
+        clipboard: { write: () => undefined },
+        hasClipboardItem: true,
+      }),
+    ).toBe(true);
+    expect(
+      clipboardWriteSupported({
+        isSecureContext: false,
+        clipboard: { write: () => undefined },
+        hasClipboardItem: true,
+      }),
+    ).toBe(false);
+    expect(
+      clipboardWriteSupported({
+        isSecureContext: true,
+        clipboard: {},
+        hasClipboardItem: true,
+      }),
+    ).toBe(false);
+    expect(
+      clipboardWriteSupported({
+        isSecureContext: true,
+        clipboard: { write: () => undefined },
+        hasClipboardItem: false,
+      }),
+    ).toBe(false);
   });
 });

@@ -9,6 +9,7 @@ from app.models.base import DEFAULT_TENANT_ID
 from app.models.media import MediaJob
 from app.models.project import Content, Project
 from app.models.publish import PublishJob
+from app.models.topic import TopicIdea
 from app.models.workflow import (
     Workflow,
     WorkflowApproval,
@@ -136,7 +137,12 @@ async def test_notifications_aggregate_attention_items(client, db_session):
     assert resp.status_code == 200
     payload = resp.json()
     items = payload["items"]
-    assert payload["counts"] == {"approval": 2, "review": 1, "failure": 2}
+    assert payload["counts"] == {
+        "approval": 2,
+        "review": 1,
+        "failure": 2,
+        "topic": 0,
+    }
     by_id = {item["id"]: item for item in items}
 
     agent_item = by_id[f"approval:{seeded['agent_run'].id}"]
@@ -174,7 +180,7 @@ async def test_notifications_ignore_other_tenants(client, db_session, tenant_fac
     assert resp.status_code == 200
     payload = resp.json()
     assert payload["items"] == []
-    assert payload["counts"] == {"approval": 0, "review": 0, "failure": 0}
+    assert payload["counts"] == {"approval": 0, "review": 0, "failure": 0, "topic": 0}
 
 
 async def test_notifications_ignore_stale_failures(client, db_session):
@@ -217,3 +223,66 @@ async def test_notifications_stream_pushes_snapshot(client, monkeypatch, db_sess
         f"approval:{seeded['agent_run'].id}",
         f"review:{seeded['review_job'].id}",
     }
+
+
+async def test_suggested_topics_appear(auth_client, auth_headers, db_session):
+    db_session.add(
+        TopicIdea(
+            tenant_id="00000000-0000-0000-0000-000000000001",
+            title="AI 选题建议",
+            status="suggested",
+        )
+    )
+    await db_session.commit()
+    response = await auth_client.get("/api/notifications", headers=auth_headers)
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["counts"]["topic"] == 1
+    assert any(
+        item["kind"] == "topic" and item["href"] == "/topics"
+        for item in payload["items"]
+    )
+
+
+async def test_suggested_topics_capped(auth_client, auth_headers, db_session):
+    db_session.add_all(
+        [
+            TopicIdea(
+                tenant_id="00000000-0000-0000-0000-000000000001",
+                title=f"热点选题 {index}",
+                status="suggested",
+            )
+            for index in range(5)
+        ]
+    )
+    await db_session.commit()
+    response = await auth_client.get("/api/notifications", headers=auth_headers)
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["counts"]["topic"] == 3
+    assert len([item for item in payload["items"] if item["kind"] == "topic"]) == 3
+
+
+async def test_suggested_topics_ignore_other_tenants_and_stale(
+    auth_client, auth_headers, db_session
+):
+    other = TopicIdea(
+        tenant_id="00000000-0000-0000-0000-000000000002",
+        title="别人的选题",
+        status="suggested",
+    )
+    stale = TopicIdea(
+        tenant_id="00000000-0000-0000-0000-000000000001",
+        title="过期选题",
+        status="suggested",
+        created_at=datetime.now(UTC) - timedelta(days=8),
+    )
+    db_session.add_all([other, stale])
+    await db_session.commit()
+    response = await auth_client.get("/api/notifications", headers=auth_headers)
+    assert response.status_code == 200
+    payload = response.json()
+    ids = {item["id"] for item in payload["items"]}
+    assert f"topic:{other.id}" not in ids
+    assert f"topic:{stale.id}" not in ids
+    assert payload["counts"]["topic"] == 0

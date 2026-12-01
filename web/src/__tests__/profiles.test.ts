@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveProfileTarget } from "../profiles";
+import { parsePillars, resolveProfileTarget } from "../profiles";
 
 const ITEMS = [
   { id: "p1", name: "主账号" },
@@ -19,4 +19,12 @@ describe("resolveProfileTarget", () => {
   it("returns undefined when there are no profiles", () => {
     expect(resolveProfileTarget([], "p1")).toBeUndefined();
   });
+});
+
+it("parses pillars from comma separated text", () => {
+  expect(parsePillars("工具评测, 行业观察 ， 案例复盘")).toEqual([
+    "工具评测",
+    "行业观察",
+    "案例复盘",
+  ]);
 });

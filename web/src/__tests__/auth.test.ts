@@ -32,6 +32,7 @@ describe("navigation filtering", () => {
     const items = visibleNavItems({ role: "viewer", is_platform_admin: false });
     expect(items.map((item) => item.to)).toEqual([
       "/profiles",
+      "/topics",
       "/projects",
       "/calendar",
       "/publish",

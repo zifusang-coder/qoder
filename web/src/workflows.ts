@@ -313,6 +313,14 @@ export function canResumeWorkflowRun(
   return run.status === "failed" && run.resume_count < 10 && controlsRun(run, viewer);
 }
 
+export function canArchiveWorkflowRun(
+  run: Pick<WorkflowRun, "status" | "triggered_by">,
+  viewer: Pick<Me, "id" | "role">,
+): boolean {
+  if (!isRunTerminal(run.status)) return false;
+  return viewer.id === run.triggered_by || isAdmin(viewer.role);
+}
+
 export function isRunTerminal(status: string): boolean {
   return status === "succeeded" || status === "failed" || status === "cancelled";
 }

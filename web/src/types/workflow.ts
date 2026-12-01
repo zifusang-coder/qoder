@@ -112,6 +112,7 @@ export interface WorkflowRun {
   created_at: string | null;
   started_at: string | null;
   finished_at: string | null;
+  archived_at: string | null;
 }
 
 export interface WorkflowNodeRun {

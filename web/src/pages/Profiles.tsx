@@ -3,7 +3,7 @@ import { FormEvent, useState } from "react";
 import { useAuth } from "../auth-context";
 import { api } from "../client";
 import EmptyState, { InlineError } from "../components/EmptyState";
-import { resolveProfileTarget } from "../profiles";
+import { parsePillars, resolveProfileTarget } from "../profiles";
 import {
   errorText,
   type Profile,
@@ -22,6 +22,7 @@ const EMPTY_FORM = {
   taboos: "",
   goals: "",
   platform_focus: "",
+  pillars: "",
 };
 
 function splitList(value: string): string[] {
@@ -43,6 +44,18 @@ function sameList(raw: string, values: string[]): boolean {
   );
 }
 
+function pillarValues(raw: string): string[] {
+  return [...new Set(parsePillars(raw))].slice(0, 20);
+}
+
+function samePillars(raw: string, values: string[]): boolean {
+  const current = pillarValues(raw);
+  return (
+    current.length === values.length &&
+    current.every((value, index) => value === values[index])
+  );
+}
+
 function formMatchesPayload(
   form: typeof EMPTY_FORM,
   payload: ProfilePayload,
@@ -55,7 +68,8 @@ function formMatchesPayload(
     form.tone.trim() === payload.tone &&
     sameList(form.taboos, payload.taboos) &&
     sameList(form.goals, payload.goals) &&
-    sameList(form.platform_focus, payload.platform_focus)
+    sameList(form.platform_focus, payload.platform_focus) &&
+    samePillars(form.pillars, payload.content_pillars)
   );
 }
 
@@ -171,6 +185,7 @@ export default function Profiles() {
       taboos: splitList(form.taboos),
       goals: splitList(form.goals),
       platform_focus: splitList(form.platform_focus),
+      content_pillars: pillarValues(form.pillars),
     });
   }
 
@@ -301,6 +316,15 @@ export default function Profiles() {
                 placeholder="公众号，小红书"
               />
             </label>
+            <label className="block space-y-1 text-sm text-ink-500">
+              <span>栏目（逗号分隔）</span>
+              <input
+                className="input text-ink-900"
+                value={form.pillars}
+                onChange={(e) => setForm({ ...form, pillars: e.target.value })}
+                placeholder="工具评测，行业观察"
+              />
+            </label>
             {(formMessage || createProfile.isError) && (
               <p className="text-sm text-coral-600">
                 {formMessage || errorText(createProfile.error)}
@@ -417,6 +441,7 @@ export default function Profiles() {
                   label="重点平台"
                   values={selected.platform_focus}
                 />
+                <Chips label="栏目" values={selected.content_pillars} />
               </section>
 
               <section className="space-y-3 card p-6">

@@ -12,6 +12,15 @@ import { useAuth } from "../auth-context";
 import { api } from "../client";
 import EmptyState, { InlineError } from "../components/EmptyState";
 import {
+  MAPPING_TARGETS,
+  mappingIssue,
+  mappingTargetLabel,
+  parseCsvHeader,
+  previewHeadline,
+  type ImportPreview,
+  type ImportProfile,
+} from "../importProfiles";
+import {
   errorText,
   platformLabel,
   type AnalyticsOverview,
@@ -38,10 +47,22 @@ export default function Analytics() {
   const [postmortemFeedback, setPostmortemFeedback] =
     useState<PostmortemFeedback | null>(null);
   const [deletingId, setDeletingId] = useState("");
+  const [profileId, setProfileId] = useState("");
+  const [preview, setPreview] = useState<ImportPreview | null>(null);
+  const [headers, setHeaders] = useState<string[]>([]);
+  const [draftName, setDraftName] = useState("");
+  const [draftMappings, setDraftMappings] = useState<Record<string, string>>(
+    {},
+  );
 
   const projects = useQuery({
     queryKey: ["projects"],
     queryFn: () => api<ProjectList>("/projects"),
+  });
+
+  const profiles = useQuery({
+    queryKey: ["analytics", "import-profiles"],
+    queryFn: () => api<ImportProfile[]>("/analytics/import-profiles"),
   });
 
   const effectiveProjectId = projectId || projects.data?.items[0]?.id || "";
@@ -68,17 +89,62 @@ export default function Analytics() {
     mutationFn: (selected: File) => {
       const formData = new FormData();
       formData.append("file", selected);
-      return api<ImportResult>("/analytics/import", {
+      const query = profileId
+        ? `?profile_id=${encodeURIComponent(profileId)}`
+        : "";
+      return api<ImportResult>(`/analytics/import${query}`, {
         method: "POST",
         body: formData,
       });
     },
     onSuccess: (result) => {
+      setPreview(null);
       qc.invalidateQueries({ queryKey: ["analytics"] });
       setImportNotice({
         kind: result.errors.length > 0 ? "warn" : "ok",
         text: `导入成功 ${result.upserted} 行，失败 ${result.errors.length} 行`,
       });
+    },
+    onError: (err) =>
+      setImportNotice({ kind: "error", text: errorText(err) }),
+  });
+
+  const previewCsv = useMutation({
+    mutationFn: (selected: File) => {
+      const formData = new FormData();
+      formData.append("file", selected);
+      const query = profileId
+        ? `?profile_id=${encodeURIComponent(profileId)}`
+        : "";
+      return api<ImportPreview>(`/analytics/import/preview${query}`, {
+        method: "POST",
+        body: formData,
+      });
+    },
+    onSuccess: (result) => {
+      setImportNotice(null);
+      setPreview(result);
+    },
+    onError: (err) => {
+      setPreview(null);
+      setImportNotice({ kind: "error", text: errorText(err) });
+    },
+  });
+
+  const saveProfile = useMutation({
+    mutationFn: () =>
+      api<ImportProfile>("/analytics/import-profiles", {
+        method: "POST",
+        body: JSON.stringify({
+          name: draftName.trim(),
+          platform: "wechat",
+          mappings: draftMappings,
+        }),
+      }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["analytics", "import-profiles"] });
+      setDraftName("");
+      setImportNotice({ kind: "ok", text: "已保存导入模板" });
     },
     onError: (err) =>
       setImportNotice({ kind: "error", text: errorText(err) }),
@@ -123,14 +189,53 @@ export default function Analytics() {
       }),
   });
 
-  function chooseFile(event: ChangeEvent<HTMLInputElement>) {
+  async function chooseFile(event: ChangeEvent<HTMLInputElement>) {
     // Capture the selection, then clear the input so picking the same file
     // again (e.g. after a failed import) still fires onChange.
     const selected = event.target.files?.[0] ?? null;
     event.target.value = "";
     importCsv.reset();
+    previewCsv.reset();
     setImportNotice(null);
+    setPreview(null);
     setFile(selected);
+    if (!selected) {
+      setHeaders([]);
+      return;
+    }
+    const text = await selected.text();
+    const parsed = parseCsvHeader(text);
+    setHeaders(parsed);
+    const guess: Record<string, string> = {};
+    for (const target of MAPPING_TARGETS) {
+      if (parsed.includes(target)) guess[target] = target;
+    }
+    setDraftMappings(guess);
+  }
+
+  function submitPreview() {
+    if (!file) {
+      setImportNotice({ kind: "error", text: "请选择 CSV 文件" });
+      return;
+    }
+    if (file.size > MAX_CSV_BYTES) {
+      setImportNotice({ kind: "error", text: "CSV 不能超过 5MB" });
+      return;
+    }
+    previewCsv.mutate(file);
+  }
+
+  function submitProfile() {
+    if (!draftName.trim()) {
+      setImportNotice({ kind: "error", text: "请填写模板名称" });
+      return;
+    }
+    const issue = mappingIssue(draftMappings);
+    if (issue) {
+      setImportNotice({ kind: "error", text: issue });
+      return;
+    }
+    saveProfile.mutate();
   }
 
   function submitImport() {
@@ -175,7 +280,7 @@ export default function Analytics() {
         </p>
       </div>
 
-      <div className="grid gap-4 card p-5 md:grid-cols-2">
+      <div className="grid gap-4 card p-5 md:grid-cols-3">
         <label className="min-w-0 space-y-1 text-sm text-ink-500">
           <span>项目</span>
           <select
@@ -187,6 +292,25 @@ export default function Analytics() {
             {(projects.data?.items ?? []).map((project) => (
               <option key={project.id} value={project.id}>
                 {project.title}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="min-w-0 space-y-1 text-sm text-ink-500">
+          <span>导入模板</span>
+          <select
+            className="input text-ink-900"
+            value={profileId}
+            onChange={(e) => {
+              setProfileId(e.target.value);
+              setPreview(null);
+            }}
+            disabled={!canWrite}
+          >
+            <option value="">不使用模板（标准表头）</option>
+            {(profiles.data ?? []).map((profile) => (
+              <option key={profile.id} value={profile.id}>
+                {profile.name} · {platformLabel(profile.platform)}
               </option>
             ))}
           </select>
@@ -204,11 +328,19 @@ export default function Analytics() {
             />
             <button
               type="button"
+              className="btn-secondary"
+              disabled={!canWrite || !file || previewCsv.isPending}
+              onClick={submitPreview}
+            >
+              {previewCsv.isPending ? "校验中…" : "预览校验"}
+            </button>
+            <button
+              type="button"
               className="btn-primary"
               disabled={!canWrite || !file || importCsv.isPending}
               onClick={submitImport}
             >
-              {importCsv.isPending ? "导入中…" : "导入"}
+              {importCsv.isPending ? "导入中…" : "确认导入"}
             </button>
           </div>
           {file && (
@@ -251,6 +383,101 @@ export default function Analytics() {
             <li key={index}>{error}</li>
           ))}
         </ul>
+      )}
+
+      {preview && (
+        <section className="card card-pad space-y-2">
+          <h2 className="text-sm font-semibold">预览校验</h2>
+          <p className="text-sm text-ink-700">{previewHeadline(preview)}</p>
+          {preview.errors.length > 0 && (
+            <ul className="space-y-1 text-xs text-coral-600">
+              {preview.errors.slice(0, 10).map((message) => (
+                <li key={message}>{message}</li>
+              ))}
+            </ul>
+          )}
+          {preview.sample.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="min-w-full text-xs">
+                <thead>
+                  <tr className="text-left text-ink-500">
+                    <th className="py-1 pr-3">内容</th>
+                    <th className="py-1 pr-3">平台</th>
+                    <th className="py-1 pr-3">日期</th>
+                    <th className="py-1 pr-3">阅读</th>
+                    <th className="py-1">点赞</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {preview.sample.map((row) => (
+                    <tr
+                      key={`${row.content_id}-${row.captured_at}`}
+                      className="border-t border-line"
+                    >
+                      <td className="py-1 pr-3">{row.content_id.slice(0, 8)}</td>
+                      <td className="py-1 pr-3">{platformLabel(row.platform)}</td>
+                      <td className="py-1 pr-3">{row.captured_at}</td>
+                      <td className="py-1 pr-3">{row.views}</td>
+                      <td className="py-1">{row.likes}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
+      {canWrite && headers.length > 0 && (
+        <section className="card card-pad space-y-3">
+          <h2 className="text-sm font-semibold">存为导入模板</h2>
+          <p className="text-xs text-ink-500">
+            CSV 表头：{headers.join("、")}
+          </p>
+          <label className="block space-y-1 text-sm text-ink-500">
+            <span>模板名称</span>
+            <input
+              className="input text-ink-900"
+              maxLength={50}
+              value={draftName}
+              onChange={(e) => setDraftName(e.target.value)}
+            />
+          </label>
+          <div className="grid gap-2 md:grid-cols-2">
+            {MAPPING_TARGETS.map((target) => (
+              <label key={target} className="space-y-1 text-sm text-ink-500">
+                <span>{mappingTargetLabel(target)}</span>
+                <select
+                  className="input text-ink-900"
+                  value={draftMappings[target] ?? ""}
+                  onChange={(e) =>
+                    setDraftMappings((prev) => {
+                      const next = { ...prev };
+                      if (e.target.value) next[target] = e.target.value;
+                      else delete next[target];
+                      return next;
+                    })
+                  }
+                >
+                  <option value="">不映射</option>
+                  {headers.map((header) => (
+                    <option key={header} value={header}>
+                      {header}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={saveProfile.isPending}
+            onClick={submitProfile}
+          >
+            {saveProfile.isPending ? "保存中…" : "保存模板"}
+          </button>
+        </section>
       )}
 
       {overview.isLoading && (

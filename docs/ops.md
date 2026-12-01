@@ -64,6 +64,16 @@ content_id,platform,captured_at,views,likes,comments,shares,saves,followers_delt
 
 `captured_at` 必须为 `YYYY-MM-DD`；`platform` 必须与内容自身平台一致。同一内容、平台、日期重复导入会覆盖指标而不是新增行。
 
+**导入模板**：`POST /api/analytics/import-profiles` 保存「CSV 列 → 指标字段」映射（目标仅限
+`content_id|external_id|title|captured_at|views|likes|comments|shares|saves|followers_delta`，
+每个平台仅一个默认模板）。携带 `profile_id` 时：
+
+- 表头只校验映射用到的列，缺失报 `CSV 缺少映射列：…`；
+- 内容依次尝试 `content_id` → `external_id`（对应 `publish_jobs.external_id`）→ `title`（去空格精确匹配，同名歧义视为找不到），但 `content_id` 非空却无法解析（非法 UUID 或不属于当前租户）时该行直接判失败、不回退到后两者，失败提示「找不到对应内容」；
+- `POST /api/analytics/import/preview?profile_id=` 只校验不落库，返回 `rows_total/rows_valid/rows_invalid/errors/sample`。
+
+`dry_run=true` 不依赖导入模板：不带 `profile_id` 时同样可用，`POST /api/analytics/import?dry_run=true` 复用同一解析结果但不写库，只返回有效行数与错误列表。
+
 `GET /api/calendar?start=<ISO>&end=<ISO>` 聚合指定时间范围内有定时时间或发布时间、且未取消的发布任务；`start`/`end` 必须带时区，范围最长 90 天。前端 `/calendar` 提供周一开始的月视图，已发布、待审核/已通过、失败任务分色显示。
 
 ## 3. 对象存储
@@ -97,6 +107,8 @@ EMBEDDING_MODEL=text-embedding-v3
 ```
 
 启用后复用默认 OpenAI 兼容提供商的 `base_url` 与密钥调用 `POST {base_url}/embeddings`（固定 `dimensions=1024`，模型需支持该维度）。写入记忆时同步生成向量；对话、技能、一稿多改与复盘按查询文本做语义检索，调用失败时自动回退到权重排序。历史记忆可用 `make embed-backfill` 补齐；未设置 `EMBEDDING_MODEL` 时保持原有权重排序，不发起嵌入请求。
+
+画像上下文注入片段包含账号名、定位、受众、语气、禁区、目标、重点平台与栏目（`content_pillars`）；栏目随技能、对话、助理调用技能与媒体任务进入提示词，工作流 Agent 节点与团队运行时通过 `profile.*` 工具读取画像；前端在画像页维护并按逗号分隔解析。
 
 ## 5. 媒体生成（短视频 / 口播配音）
 
@@ -148,9 +160,12 @@ cd backend && RUN_AGENT_E2E=1 uv run pytest tests/test_agent_e2e.py -q
 ## 7. 工作流（第 2 层）
 
 - **入口**：`/workflows` 列表与内置模板；`/workflows/:id` 画布编辑器；`/workflows/:id/runs/:runId` 运行详情。admin/owner 可编辑与发布，editor 可运行已发布版本，viewer 只读。
+- **内置模板**：每周选题、批量平台改写、发布后复盘、内容团队、热点选题成稿。热点选题成稿（`hot_topic_launch`）流程为热点关键词 → 选题 Agent（`trend.list`/`topic.list`/`topic.create`）→ 人工确认 → 成稿 Agent → 审稿 → `project.create` 建草稿；成稿 Agent 的提示词会带入关键词与选题 Agent 的产出文本。选题 Agent 在人工确认前即写入选题池；运行被取消或因审批驳回而失败时，本次运行（含 agent 子运行）写入且尚未转项目的选题会自动删除（见下方「选题清理」），已转项目的选题保留，需清理时到选题页手动处理。
 - **节点**：输入、工具、Agent、条件、审核、输出六类；DAG 支持并行分支与汇合，条件节点用 `true`/`false` 两条出边，汇合节点在全部活跃分支结束后执行一次。
 - **版本**：草稿自动保存（`draft_revision` 乐观锁），发布生成不可变 `workflow_versions`；编辑草稿不影响已发布版本与历史运行，可把任意历史版本恢复为草稿。
 - **运行**：`POST /api/workflows/{id}/runs` 返回 `202` 并入队 arq 的 `run_workflow_job`；按 `WORKFLOW_TIME_SLICE_SECONDS` 分片推进，崩溃由心跳对账续跑，失败可从失败处续跑（`resume_count < 10`）。
+- **归档**：`POST /api/workflow-runs/{id}/archive` 仅接受终态运行（`succeeded/failed/cancelled`），发起人或 admin/owner 可操作，活跃运行返回 `409 workflow_run_active`；`DELETE` 取消归档。`GET /api/workflows/{id}/runs` 默认只返回未归档运行，`include_archived=true` 可查看全部；运行详情与审计始终可读。归档不删除节点记录与结果。
+- **选题清理**：运行被取消或因审批驳回而失败时，自动删除本次运行（含 agent 子运行）写入且尚未转项目的选题，并写 `topic.cleanup` 审计（detail 仅含数量与原因）。
 - **观测**：`GET /api/workflow-runs/{id}/stream` 推送运行快照，终态自动关闭；前端不再轮询。
 - **审批与发布边界**：命中租户策略 `confirm` 的工具或审核节点挂起为 `waiting_approval`，由非发起人的 admin/owner 决定；工作流只调用注册表里已有的工具，真实发布与排期仍无工具，只创建 `status=draft` 的发布任务。
 - **定时**：`POST /api/workflows/{id}/schedules` 支持每日/每周（星期 1=周一 … 7=周日）+ 本地时间与时区；`(schedule_id, scheduled_for)` 唯一约束保证到点只触发一次，工作流已有活跃运行时跳过并写 `workflow.schedule.skipped` 审计。
@@ -206,7 +221,7 @@ make docker-down    # 停止容器，保留 pgdata 与 outputs 卷
 - api 只绑定 `127.0.0.1:8010`，web 绑定 `127.0.0.1:8080`；对外入口统一走 web 的 nginx。本机抓取指标用 `http://127.0.0.1:8010/metrics`。
 - nginx 反代 `/api/` 时关闭 `proxy_buffering`、读超时 3600s，对话与运行 SSE 才能实时下发；同时生成 `X-Request-ID`。
 - api 与 worker 共享名为 `outputs` 的卷（容器内 `/data/outputs`），本地对象存储的产物与导出对两侧都可见。
-- 后端镜像以非 root 用户运行，内置 ffmpeg 与 edge-tts；前端镜像为多阶段构建 + nginx 静态托管。
+- 后端镜像以非 root 用户运行，内置 ffmpeg、edge-tts 与 Noto CJK 字体（封面卡片与小红书卡片渲染）；前端镜像为多阶段构建 + nginx 静态托管。
 
 排障：若 `make docker-build` 报 buildx 会话错误（如 `x-docker-expose-session-sharedkey` 含非打印字符），属本机 Docker Desktop builder 状态问题而非镜像缺陷，可重启 Docker Desktop，或临时用经典构建器逐镜像构建：`DOCKER_BUILDKIT=0 docker build -t newmedia-api:verify -f backend/Dockerfile .`（web 同理，上下文为 `web/`）。
 
@@ -216,6 +231,7 @@ make docker-down    # 停止容器，保留 pgdata 与 outputs 卷
 - **指标**：`GET /metrics` 输出 Prometheus 文本格式，含 `newmedia_http_requests_total{method,path,status}` 与 `newmedia_run_failures_total{kind,code}`；`path` 为路由模板，基数有界。启用时设置 `METRICS_TOKEN`，请求带 `Authorization: Bearer <token>` 或 `X-Metrics-Token`。
 - **失败告警**：每次运行终态失败（Agent/团队/工作流/媒体）累加计数；配置 `ALERT_WEBHOOK_URL` 后尽力投递 JSON（3 秒超时，失败只记日志）。告警体只含应用名、事件、类型、资源 ID、租户 ID 与错误码，不含提示词、消息正文或凭据。
 - **健康检查**：`GET /health`；compose 中 api 用该端点，worker 用 `arq --check`，web 用 nginx `location = /healthz`。
+- **热点雷达**：worker 每 20 分钟执行一次 `trend-refresh`（分钟 0/20/40），抓取公开热榜；单个来源失败只记日志并跳过、不影响其他来源，任务整体异常时回滚该次会话。热榜属外部公开数据，健康检查不依赖它。若通知中心处于饱和态，铃铛的选题计数可能为 0，以「选题」页为准。
 
 ## 11. 测试与验收
 

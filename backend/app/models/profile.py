@@ -29,6 +29,7 @@ class Profile(TenantScoped):
     taboos: Mapped[list] = mapped_column(JSONType, default=list)
     goals: Mapped[list] = mapped_column(JSONType, default=list)
     platform_focus: Mapped[list] = mapped_column(JSONType, default=list)
+    content_pillars: Mapped[list] = mapped_column(JSONType, default=list)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
 
 

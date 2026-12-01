@@ -42,6 +42,7 @@ class ProfileIn(BaseModel):
     taboos: list[_PROFILE_ITEM] = Field(default_factory=list, max_length=20)
     goals: list[_PROFILE_ITEM] = Field(default_factory=list, max_length=20)
     platform_focus: list[_PROFILE_ITEM] = Field(default_factory=list, max_length=20)
+    content_pillars: list[_PROFILE_ITEM] = Field(default_factory=list, max_length=20)
 
 
 class ProfileUpdate(BaseModel):
@@ -55,6 +56,7 @@ class ProfileUpdate(BaseModel):
     taboos: list[_PROFILE_ITEM] | None = Field(default=None, max_length=20)
     goals: list[_PROFILE_ITEM] | None = Field(default=None, max_length=20)
     platform_focus: list[_PROFILE_ITEM] | None = Field(default=None, max_length=20)
+    content_pillars: list[_PROFILE_ITEM] | None = Field(default=None, max_length=20)
     is_active: bool | None = None
 
 
@@ -68,6 +70,7 @@ class ProfileOut(BaseModel):
     taboos: list[str]
     goals: list[str]
     platform_focus: list[str]
+    content_pillars: list[str]
     is_active: bool
 
 
@@ -111,6 +114,7 @@ def _out(profile: Profile) -> ProfileOut:
         taboos=list(profile.taboos or []),
         goals=list(profile.goals or []),
         platform_focus=list(profile.platform_focus or []),
+        content_pillars=list(profile.content_pillars or []),
         is_active=profile.is_active,
     )
 
@@ -174,6 +178,7 @@ async def create_profile(
         taboos=payload.taboos,
         goals=payload.goals,
         platform_focus=payload.platform_focus,
+        content_pillars=payload.content_pillars,
     )
     session.add(profile)
     await session.commit()

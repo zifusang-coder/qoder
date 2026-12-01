@@ -14,14 +14,18 @@ from app.models.agent import AgentApproval, AgentRun
 from app.models.media import MediaJob
 from app.models.project import Content
 from app.models.publish import PublishJob
+from app.models.topic import TopicIdea
 from app.models.workflow import WorkflowApproval, WorkflowRun
 
 FAILURE_WINDOW = timedelta(days=7)
 FAILED_PUBLISH_STATUSES = ("precheck_failed", "export_failed", "publish_failed")
 ITEM_LIMIT = 30
+# 选题建议只是提示性的 info 项，单独限流以免挤掉待审批与失败项；
+# 完整的选题列表在 /topics 页面。
+TOPIC_FEED_LIMIT = 3
 DETAIL_CHARS = 80
 
-KINDS = ("approval", "review", "failure")
+KINDS = ("approval", "review", "failure", "topic")
 
 
 def _excerpt(text: str, limit: int = DETAIL_CHARS) -> str:
@@ -300,6 +304,34 @@ def _sort_key(item: dict[str, Any]) -> str:
     return item["created_at"] or ""
 
 
+async def _topic_items(session: AsyncSession, tenant_id: str) -> list[dict]:
+    rows = (
+        await session.execute(
+            select(TopicIdea)
+            .where(
+                TopicIdea.tenant_id == tenant_id,
+                TopicIdea.status == "suggested",
+                TopicIdea.created_at >= datetime.now(UTC) - FAILURE_WINDOW,
+            )
+            .order_by(TopicIdea.created_at.desc())
+            .limit(min(ITEM_LIMIT, TOPIC_FEED_LIMIT))
+        )
+    ).scalars().all()
+    return [
+        _item(
+            kind="topic",
+            source="topic",
+            severity="info",
+            title="新的热点选题建议",
+            detail=_excerpt(row.title),
+            href="/topics",
+            ref=row.id,
+            at=row.created_at,
+        )
+        for row in rows
+    ]
+
+
 async def collect_notifications(
     session: AsyncSession, tenant_id: str
 ) -> dict[str, Any]:
@@ -308,6 +340,7 @@ async def collect_notifications(
     items.extend(await _workflow_approval_items(session, tenant_id))
     items.extend(await _review_items(session, tenant_id))
     items.extend(await _failure_items(session, tenant_id))
+    items.extend(await _topic_items(session, tenant_id))
     items.sort(key=_sort_key, reverse=True)
     items = items[:ITEM_LIMIT]
     counts = {kind: 0 for kind in KINDS}

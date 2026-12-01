@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from arq.connections import ArqRedis
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Header, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -28,7 +28,7 @@ from app.models.workflow import (
 )
 from app.permissions import admin_access, editor_access, viewer_access
 from app.queue import get_queue
-from app.services.audit import record_best_effort
+from app.services.audit import record, record_best_effort
 from app.services.live import snapshot_stream
 from app.workflow import approvals as workflow_approvals
 from app.workflow import lifecycle
@@ -76,6 +76,7 @@ class WorkflowRunOut(BaseModel):
     created_at: datetime | None
     started_at: datetime | None
     finished_at: datetime | None
+    archived_at: datetime | None
 
 
 class NodeRunOut(BaseModel):
@@ -233,6 +234,7 @@ def _run_out(run: WorkflowRun, version: int) -> WorkflowRunOut:
         created_at=run.created_at,
         started_at=run.started_at,
         finished_at=run.finished_at,
+        archived_at=run.archived_at,
     )
 
 
@@ -506,6 +508,7 @@ async def start_run(
 async def list_runs(
     workflow_id: str,
     status: str | None = Query(default=None),
+    include_archived: bool = Query(default=False),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     user: User = Depends(viewer_access),  # noqa: B008
@@ -525,6 +528,8 @@ async def list_runs(
     )
     if status:
         stmt = stmt.where(WorkflowRun.status == status)
+    if not include_archived:
+        stmt = stmt.where(WorkflowRun.archived_at.is_(None))
     stmt = (
         stmt.order_by(WorkflowRun.created_at.desc(), WorkflowRun.id.desc())
         .limit(limit)
@@ -632,6 +637,70 @@ async def _run_detail(
         approvals=approvals,
         result=run.result or {},
     )
+
+
+ARCHIVABLE = frozenset({"succeeded", "failed", "cancelled"})
+
+
+def _can_archive(run: WorkflowRun, user: User) -> bool:
+    if run.triggered_by == user.id:
+        return True
+    return user.role in ("owner", "admin")
+
+
+@router.post("/workflow-runs/{run_id}/archive", response_model=WorkflowRunOut)
+async def archive_run(
+    run_id: str,
+    request: Request,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> WorkflowRunOut:
+    run = await _owned_run(session, run_id, user)
+    if not _can_archive(run, user):
+        raise AppError("forbidden", "只能归档自己发起的运行", 403)
+    if run.status not in ARCHIVABLE:
+        raise AppError("workflow_run_active", "运行尚未结束，无法归档", 409)
+    if run.archived_at is None:
+        run.archived_at = _now()
+        await record(
+            session,
+            tenant_id=run.tenant_id,
+            action="workflow.run.archive",
+            actor=user,
+            resource_type="workflow_run",
+            resource_id=str(run.id),
+            request=request,
+        )
+        await session.commit()
+        await session.refresh(run)
+    return _run_out(run, await _version_number(session, run))
+
+
+@router.delete("/workflow-runs/{run_id}/archive", response_model=WorkflowRunOut)
+async def unarchive_run(
+    run_id: str,
+    request: Request,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> WorkflowRunOut:
+    run = await _owned_run(session, run_id, user)
+    if not _can_archive(run, user):
+        raise AppError("forbidden", "只能归档自己发起的运行", 403)
+    if run.archived_at is None:
+        raise AppError("workflow_run_not_archived", "运行未归档", 409)
+    run.archived_at = None
+    await record(
+        session,
+        tenant_id=run.tenant_id,
+        action="workflow.run.unarchive",
+        actor=user,
+        resource_type="workflow_run",
+        resource_id=str(run.id),
+        request=request,
+    )
+    await session.commit()
+    await session.refresh(run)
+    return _run_out(run, await _version_number(session, run))
 
 
 @router.post("/workflow-runs/{run_id}/cancel", response_model=WorkflowRunOut)

@@ -30,6 +30,14 @@ skills/<skill-id>/
 | `tools` | `llm` / `http` / `script` 的子集 |
 | `cost_estimate_tokens` | 用于成本展示的估算值 |
 
+## 内置媒体类技能
+
+| 技能 | 输入 | 输出 | 运行依赖 |
+| --- | --- | --- | --- |
+| `xhs-cards` | `title`、`body`、`output_dir`；可选 `theme`（`warm`/`fresh`/`dark`）、`max_cards`（2–9，默认 6） | JSON：`{path, count, cards:[{index, path}]}`，每张 1080×1440 PNG | Pillow + 中文字体（生产镜像已装 `fonts-noto-cjk`） |
+
+`xhs-cards` 由 LLM 生成卡片文案，后处理脚本 `scripts/render_cards.py` 负责排版渲染；`output_dir` 必须位于 `OUTPUTS_DIR` 内，否则脚本拒绝执行。缺少中文字体时脚本会回退到系统字体并在 stderr 报警，卡片仍可生成但字形可能与预期不同。
+
 ## 新增技能检查清单
 
 - [ ] 目录名与 `id` 一致，`manifest.yaml` 能通过注册表加载（启动日志无 `ManifestError`）。
