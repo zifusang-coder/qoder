@@ -979,7 +979,8 @@ async def create_job_cover(
         project=project,
         skill_id="cover-image",
         payload={
-            "title": content.title,
+            # Content 标题上限 300，cover-image manifest 的 title maxLength 为 60
+            "title": (content.title or "")[:60],
             "subtitle": payload.subtitle,
             "style": payload.style,
             "ratio": payload.ratio,

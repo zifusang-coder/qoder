@@ -350,6 +350,16 @@ async def _link_cover_to_content(
     if content is None or content.tenant_id != job.tenant_id:
         logger.info("封面回链内容不存在 job=%s content_id=%s", job.id, link_id)
         return
+    if content.project_id != job.project_id:
+        # 封面文件存储在 job.project_id 下，跨项目回链会导致
+        # wechat-draft 按内容项目读取时找不到文件，直接跳过
+        logger.warning(
+            "封面回链内容跨项目，跳过 job=%s content_id=%s content_project=%s",
+            job.id,
+            link_id,
+            content.project_id,
+        )
+        return
     linked = (
         await session.execute(
             select(ContentVersion).where(

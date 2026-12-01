@@ -10,6 +10,7 @@ from sqlalchemy import select
 from app.config import get_settings
 from app.llm.types import Usage
 from app.models.base import DEFAULT_TENANT_ID
+from app.models.media import MediaJob
 from app.models.project import Content, ContentVersion, Project
 from app.models.tenant import Tenant
 from app.queue import get_queue
@@ -355,5 +356,160 @@ async def test_publish_job_cover_route_404_for_unknown_job(
             json={"style": "杂志简约", "ratio": "wechat_cover"},
         )
         assert resp.status_code == 404
+    finally:
+        _teardown(monkeypatch)
+
+
+async def test_cover_route_with_link_content_id_persists_string(
+    client, db_session, tmp_path, monkeypatch
+):
+    """路由带 link_content_id 时必须 202，且 payload 落库为 JSON 可序列化的字符串。"""
+    _setup(tmp_path, monkeypatch)
+    try:
+        project_id = await _create_project(client, "封面关联")
+        content_id = await _create_content(client, project_id, "储能指南")
+        resp = await client.post(
+            f"/api/projects/{project_id}/media/cover-image",
+            json={
+                "title": "储能指南",
+                "style": "杂志简约",
+                "ratio": "wechat_cover",
+                "link_content_id": content_id,
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        body = resp.json()
+        job = (
+            await db_session.execute(
+                select(MediaJob).where(MediaJob.id == uuid.UUID(body["id"]))
+            )
+        ).scalar_one()
+        raw_link = job.payload.get("link_content_id")
+        assert isinstance(raw_link, str), repr(raw_link)
+        assert raw_link == content_id
+    finally:
+        _teardown(monkeypatch)
+
+
+async def test_cover_route_creates_wechat_platform_content(
+    client, db_session, tmp_path, monkeypatch
+):
+    """cover-image 经路由创建的 Content 平台必须是 wechat，而非 douyin 默认。"""
+    registry, storage, _ = _setup(tmp_path, monkeypatch)
+    try:
+        project_id = await _create_project(client, "封面平台")
+        resp = await client.post(
+            f"/api/projects/{project_id}/media/cover-image",
+            json={"title": "储能指南", "style": "杂志简约", "ratio": "wechat_cover"},
+        )
+        assert resp.status_code == 202, resp.text
+        processed = await run_media_job(
+            session=db_session,
+            job_id=resp.json()["id"],
+            registry=registry,
+            storage=storage,
+        )
+        assert processed.status == "succeeded", processed.error_message
+        image_content = (
+            await db_session.execute(select(Content).where(Content.kind == "image"))
+        ).scalar_one()
+        assert image_content.platform == "wechat"
+    finally:
+        _teardown(monkeypatch)
+
+
+async def test_publish_cover_route_truncates_long_content_title(
+    client, tmp_path, monkeypatch
+):
+    """Content 标题最长 300 字，cover-image manifest title 上限 60，路由需截断。"""
+    _setup(tmp_path, monkeypatch)
+    try:
+        project_id = await _create_project(client, "长标题封面")
+        content_id = await _create_content(client, project_id, "超长标题" * 20)
+        account = (
+            await client.post(
+                "/api/accounts",
+                json={
+                    "platform": "wechat",
+                    "name": "长标题账号",
+                    "credential": {"app_id": "wx-long", "app_secret": "long-secret"},
+                },
+            )
+        ).json()
+        job = (
+            await client.post(
+                "/api/publish/jobs",
+                json={
+                    "content_id": content_id,
+                    "platform": "wechat",
+                    "account_id": account["id"],
+                },
+            )
+        ).json()
+        resp = await client.post(
+            f"/api/publish/jobs/{job['id']}/cover",
+            json={"style": "杂志简约", "ratio": "wechat_cover"},
+        )
+        assert resp.status_code == 202, resp.text
+        assert resp.json()["skill_id"] == "cover-image"
+    finally:
+        _teardown(monkeypatch)
+
+
+async def test_cover_link_skips_cross_project_content(
+    db_session, tmp_path, monkeypatch
+):
+    """cover 任务跨项目关联内容时不回链（同租户不同项目）。"""
+    registry, storage, _ = _setup(tmp_path, monkeypatch)
+    try:
+        project_a = Project(tenant_id=DEFAULT_TENANT_ID, title="封面项目A")
+        db_session.add(project_a)
+        await db_session.flush()
+        project_b = Project(tenant_id=DEFAULT_TENANT_ID, title="内容项目B")
+        db_session.add(project_b)
+        await db_session.flush()
+        article = Content(
+            tenant_id=DEFAULT_TENANT_ID,
+            project_id=project_b.id,
+            platform="wechat",
+            kind="article",
+            title="跨项目文章",
+            current_version=1,
+        )
+        db_session.add(article)
+        await db_session.flush()
+        version = ContentVersion(
+            tenant_id=DEFAULT_TENANT_ID,
+            content_id=article.id,
+            version=1,
+            title="跨项目文章",
+            body="正文",
+            source="manual",
+        )
+        db_session.add(version)
+        await db_session.commit()
+
+        job = await create_media_job(
+            session=db_session,
+            registry=registry,
+            tenant_id=DEFAULT_TENANT_ID,
+            project=project_a,
+            skill_id="cover-image",
+            payload={
+                "title": "跨项目文章",
+                "style": "杂志简约",
+                "ratio": "wechat_cover",
+                "link_content_id": str(article.id),
+            },
+        )
+        processed = await run_media_job(
+            session=db_session,
+            job_id=job.id,
+            registry=registry,
+            storage=storage,
+        )
+        assert processed.status == "succeeded", processed.error_message
+        await db_session.refresh(version)
+        assert "cover" not in (version.meta or {})
     finally:
         _teardown(monkeypatch)

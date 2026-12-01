@@ -721,13 +721,18 @@ async def create_project_media(
     queue: ArqRedis | None = Depends(get_queue),  # noqa: B008
 ) -> MediaJobOut:
     project = await _owned_project(session, project_id, user)
+    payload = payload.model_dump(mode="json")
+    if skill_id == "cover-image":
+        # cover-image 无平台概念：去掉 MediaIn 的 douyin 默认，
+        # 让 generate_media 的 wechat 兜底生效
+        payload.pop("platform", None)
     job = await create_media_job(
         session=session,
         registry=registry,
         tenant_id=user.tenant_id,
         project=project,
         skill_id=skill_id,
-        payload=payload.model_dump(),
+        payload=payload,
         created_by=user.id,
     )
     await _enqueue_media_job(queue, session, job)
