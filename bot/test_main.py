@@ -57,10 +57,10 @@ async def test_stub_route_with_empty_configured_token_is_503():
     assert resp.json()["code"] == "bot_disabled"
 
 
-async def test_stub_route_with_correct_token_is_501(monkeypatch):
+async def test_login_route_with_correct_token_without_body_is_422(monkeypatch):
+    # 登录接口已实现：缺 {account_id} 请求体返回 422，而不进入业务逻辑
     monkeypatch.setenv("BOT_TOKEN", "sekret")
     get_settings.cache_clear()
     async with _client() as c:
         resp = await c.post(LOGIN_URL, headers={"Authorization": "Bearer sekret"})
-    assert resp.status_code == 501
-    assert resp.json()["code"] == "not_implemented"
+    assert resp.status_code == 422
