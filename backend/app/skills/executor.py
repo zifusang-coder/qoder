@@ -15,6 +15,7 @@ from app.errors import AppError
 from app.llm.gateway import LLMGateway
 from app.llm.types import Usage
 from app.models.skill import SkillRun
+from app.services.imagegen import RATIO_SIZES, generate_image
 from app.skills.manifest import LoadedSkill
 from app.skills.registry import SkillRegistry
 from app.skills.runner import run_script
@@ -184,6 +185,24 @@ class SkillExecutor:
                 llm_fallback = exc.code
                 data = dict(fallback)
                 text = json.dumps(data, ensure_ascii=False)
+            if skill.manifest.imagegen:
+                ratio = str(inputs.get("ratio") or "")
+                if ratio not in RATIO_SIZES:
+                    raise AppError("image_ratio_invalid", f"未知封面比例 {ratio}", 400)
+                if not isinstance(data, dict) or not str(
+                    data.get("image_prompt") or ""
+                ):
+                    raise AppError("image_prompt_missing", "模型未返回图像描述", 502)
+                negative_prompt = (
+                    str(data["negative_prompt"]) if data.get("negative_prompt") else None
+                )
+                data["image"] = await generate_image(
+                    str(data["image_prompt"]),
+                    size=RATIO_SIZES[ratio],
+                    negative_prompt=negative_prompt,
+                    session=self.session,
+                    tenant_id=self.tenant_id,
+                )
             if skill.manifest.postprocess:
                 data = await run_script(
                     skill.manifest.dir / skill.manifest.postprocess,

@@ -1,0 +1,35 @@
+id: cover-image
+name: AI 封面
+version: "0.1.0"
+layer: produce
+description: 用 AI 生成封面底图并用 Pillow 叠标题/副标题/品牌角标，支持公众号/小红书/视频三种比例
+inputs:
+  type: object
+  required: [title, style, ratio]
+  properties:
+    title:
+      type: string
+      maxLength: 60
+    subtitle:
+      type: string
+      maxLength: 80
+    style:
+      type: string
+      maxLength: 60
+      description: 画面风格描述，如 杂志简约/国潮插画/科技渐变
+    ratio:
+      type: string
+      enum: [wechat_cover, xhs_first, video_cover]
+context:
+  profile: false
+  references: []
+outputs:
+  format: json
+llm:
+  tier: fast
+  temperature: 0.5
+tools: [llm, script]
+imagegen: true
+postprocess: scripts/render_cover.py
+postprocess_timeout: 300
+cost_estimate_tokens: 600
