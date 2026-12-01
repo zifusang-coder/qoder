@@ -92,6 +92,7 @@ BLOCKED_ERROR_CODES = {
     "account_platform_mismatch",
     "platform_content_mismatch",
     "platform_not_available",
+    "publish_rate_limited",
 }
 
 WORKFLOW_INTERNAL_ERROR = "workflow_internal_error"

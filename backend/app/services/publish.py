@@ -1,14 +1,15 @@
 import asyncio
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.errors import AppError
 from app.models.project import Content, ContentVersion
 from app.models.publish import PlatformAccount, PublishEvent, PublishJob
+from app.publish.adapters import BROWSER_ADAPTER_PLATFORMS
 from app.publish.base import (
     PublishConfigError,
     PublishContent,
@@ -31,18 +32,50 @@ MUTABLE_JOB_FIELDS = {
     "external_url",
     "published_at",
     "export_path",
+    "bot_state",
+    "bot_screenshot",
 }
 FIELD_LIMITS = {
     "error": 1000,
     "external_id": 200,
     "external_url": 1000,
     "export_path": 1000,
+    "bot_state": 32,
+    "bot_screenshot": 1000,
 }
 MAX_PUBLISH_ATTEMPTS = 5
 EXPORTABLE_STATUSES = {"draft", "awaiting_review", "approved"}
 EXPORT_FAILED_MESSAGE = "导出失败，请稍后重试"
 EXPORT_IN_FLIGHT_MESSAGE = "导出请求已提交，等待完成"
 EXPORT_LEASE_SECONDS = 60
+BROWSER_DAILY_WINDOW = timedelta(hours=24)
+RATE_LIMITED_MESSAGE = "今日发布已达每日上限 {limit} 条，请明天再试"
+DEFAULT_DAILY_LIMIT = 5
+
+
+def get_publish_daily_limit(session: AsyncSession) -> int:
+    """每日发布上限读取缝隙：暂返回常量，Task 6/7 接入真实设置存储。"""
+    return DEFAULT_DAILY_LIMIT
+
+
+async def _count_recent_browser_publishes(
+    session: AsyncSession, account: PlatformAccount
+) -> int:
+    # bot 草稿已进草稿箱也算一次配额；非 bot 通道（开放接口）不受此上限保护
+    cutoff = datetime.now(UTC) - BROWSER_DAILY_WINDOW
+    return (
+        await session.execute(
+            select(func.count())
+            .select_from(PublishJob)
+            .where(
+                PublishJob.tenant_id == account.tenant_id,
+                PublishJob.account_id == account.id,
+                PublishJob.status == "published",
+                PublishJob.published_at >= cutoff,
+                PublishJob.bot_state != "",
+            )
+        )
+    ).scalar_one()
 
 
 class JobNotFound(LookupError):
@@ -391,6 +424,30 @@ async def execute_job(
     if account.platform != job.platform:
         raise AppError("account_platform_mismatch", "账号平台与发布平台不一致", 409)
 
+    browser_platform = job.platform in BROWSER_ADAPTER_PLATFORMS
+    if browser_platform:
+        limit = get_publish_daily_limit(session)
+        published_recently = await _count_recent_browser_publishes(session, account)
+        if published_recently >= limit:
+            try:
+                await apply_action(
+                    session,
+                    job.id,
+                    "fail",
+                    tenant_id=tenant_id,
+                    actor=actor,
+                    note=RATE_LIMITED_MESSAGE.format(limit=limit),
+                    fields={"error": RATE_LIMITED_MESSAGE.format(limit=limit)},
+                )
+            except InvalidTransition:
+                # 用户取消或另一执行者已推进状态，保留真实状态即可
+                await session.rollback()
+            raise AppError(
+                "publish_rate_limited",
+                RATE_LIMITED_MESSAGE.format(limit=limit),
+                429,
+            )
+
     # 先落库次数与进行中标记：进程崩溃后仍能看出请求已提交平台
     previous_attempts = job.attempts
     job = await apply_action(
@@ -420,6 +477,17 @@ async def execute_job(
             attempts=previous_attempts,
         )
         raise
+    except AppError as exc:
+        # bot 透传错误（bot_not_configured/invalid_media_path 等）必须保留自身 code
+        await _persist_failure(
+            session,
+            job.id,
+            exc.message,
+            tenant_id=tenant_id,
+            actor=actor,
+            attempts=previous_attempts + 1,
+        )
+        raise
     except Exception as exc:  # noqa: BLE001 - 任何适配器异常都必须归一化后才能返回
         # 未预期异常只暴露类名，避免把内部细节或密钥带进响应
         failure = (
@@ -438,18 +506,25 @@ async def execute_job(
         )
         raise failure from None
 
+    raw = result.raw if isinstance(result.raw, dict) else {}
+    succeed_fields = {
+        "external_id": result.external_id,
+        "external_url": result.url or "",
+        "published_at": datetime.now(UTC),
+        "error": "",
+    }
+    if browser_platform:
+        # 浏览器平台此时仅进平台草稿箱，前端靠 bot_state 区分待确认
+        succeed_fields["bot_state"] = str(raw.get("state") or "")
+        succeed_fields["bot_screenshot"] = str(raw.get("screenshot") or "")
+
     published = await apply_action(
         session,
         job.id,
         "succeed",
         tenant_id=tenant_id,
         actor=actor,
-        fields={
-            "external_id": result.external_id,
-            "external_url": result.url,
-            "published_at": datetime.now(UTC),
-            "error": "",
-        },
+        fields=succeed_fields,
     )
     if result.credential_patch:
         published_id = published.id

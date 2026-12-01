@@ -277,7 +277,7 @@ def test_illegal_transitions(current, action):
         next_status(current, action)
 
 
-@pytest.mark.parametrize("current", ["exported", "published"])
+@pytest.mark.parametrize("current", ["exported"])
 @pytest.mark.parametrize(
     "action",
     [
@@ -298,6 +298,14 @@ def test_illegal_transitions(current, action):
 def test_terminal_states_reject_all_actions(current, action):
     with pytest.raises(InvalidTransition):
         next_status(current, action)
+
+
+def test_published_fail_allowed_only_for_bot_confirm_failure():
+    # published 仅在 bot 确认提交失败的人工回退路径上允许 fail（浏览器草稿箱语义）
+    assert next_status("published", "fail") == "publish_failed"
+    for action in ("submit", "approve", "reject", "publish", "export", "retry"):
+        with pytest.raises(InvalidTransition):
+            next_status("published", action)
 
 
 @pytest.mark.parametrize(

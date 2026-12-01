@@ -28,6 +28,7 @@ from app.publish.registry import (
 )
 from app.publish.state import InvalidTransition
 from app.services.audit import record, record_best_effort
+from app.services.bot_client import bot_confirm
 from app.services.precheck import run_precheck
 from app.services.publish import (
     ContentChanged,
@@ -123,6 +124,8 @@ class JobOut(BaseModel):
     external_id: str
     external_url: str
     export_path: str
+    bot_state: str
+    bot_screenshot: str
     attempts: int
     error: str
     checks: dict
@@ -178,6 +181,8 @@ def _out(
         external_id=job.external_id,
         external_url=job.external_url,
         export_path=job.export_path,
+        bot_state=job.bot_state,
+        bot_screenshot=job.bot_screenshot,
         attempts=job.attempts,
         error=job.error,
         checks=job.checks or {},
@@ -650,6 +655,69 @@ async def execute_publish(
         request=request,
     )
     return _out(job, content.kind)
+
+
+@router.post("/jobs/{job_id}/confirm", response_model=JobOut)
+async def confirm_publish(
+    job_id: str,
+    request: Request,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> JobOut:
+    """人工确认浏览器平台草稿：调 bot confirm 并回写外部链接与状态。"""
+    job = await _owned_job(session, job_id, user)
+    if job.status != "published" or job.bot_state != "awaiting_confirm":
+        raise AppError(
+            "job_not_awaiting_confirm", "任务不在等待人工确认状态", 409
+        )
+
+    payload = await bot_confirm(job.external_id)
+    state = str(payload.get("state") or "")
+
+    if state == "failed":
+        # 提交失败仍保留截图供人工核查平台侧实际状态
+        job = await apply_action(
+            session,
+            job.id,
+            "fail",
+            tenant_id=user.tenant_id,
+            actor=user.email,
+            note="人工确认提交失败",
+            fields={
+                "bot_state": "failed",
+                "error": "人工确认提交失败，请到平台后台核实",
+            },
+        )
+        await record_best_effort(
+            session,
+            tenant_id=user.tenant_id,
+            action="publish.bot_confirm",
+            actor=user,
+            resource_type="publish_job",
+            resource_id=str(job.id),
+            detail={"state": "failed"},
+            request=request,
+        )
+        return await _job_out(session, job)
+
+    external_id = payload.get("external_id")
+    external_url = payload.get("url")
+    job.external_id = external_id if isinstance(external_id, str) else job.external_id
+    job.external_url = external_url if isinstance(external_url, str) else ""
+    job.bot_state = "confirmed"
+    await session.commit()
+    await session.refresh(job)
+    await record_best_effort(
+        session,
+        tenant_id=user.tenant_id,
+        action="publish.bot_confirm",
+        actor=user,
+        resource_type="publish_job",
+        resource_id=str(job.id),
+        detail={"state": "confirmed"},
+        request=request,
+    )
+    return await _job_out(session, job)
 
 
 @router.post("/jobs/{job_id}/export", response_model=JobOut)
