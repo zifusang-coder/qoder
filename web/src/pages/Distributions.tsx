@@ -7,6 +7,7 @@ import EmptyState, { InlineError } from "../components/EmptyState";
 import {
   STAGE_COLUMNS,
   STAGE_COLUMN_LABELS,
+  detailNeedsPoll,
   failureColumn,
   stageCellClass,
   targetStage,
@@ -106,8 +107,12 @@ export default function Distributions() {
     queryKey: ["distribution", openDetail],
     queryFn: () => api<DistributionDetail>(`/distributions/${openDetail}`),
     enabled: Boolean(openDetail),
+    // succeeded 后仍有 awaiting_confirm 目标时继续轮询：发布页确认后，
+    // 展开中的矩阵在一个轮询周期内收敛到 confirmed/published。
     refetchInterval: (query) =>
-      query.state.data?.status === "running" ? POLL_MS : false,
+      query.state.data && detailNeedsPoll(query.state.data)
+        ? POLL_MS
+        : false,
   });
 
   // 数据回流列：展开详情时结合分析概览派生 has_data。
@@ -509,6 +514,7 @@ export default function Distributions() {
                                   has_data: analyticsKeys.has(
                                     `${task.content_id}:${target.platform}`,
                                   ),
+                                  bot_state: target.job.bot_state,
                                 })
                               : "draft";
                             const failedAt = target.job
@@ -527,17 +533,31 @@ export default function Distributions() {
                                     {target.account?.name ?? target.account_id}
                                   </span>
                                 </td>
-                                {STAGE_COLUMNS.map((column: StageColumn) => (
-                                  <td
-                                    key={column}
-                                    className="px-2 py-1.5 text-center"
-                                  >
-                                    <i
-                                      title={STAGE_COLUMN_LABELS[column]}
-                                      className={`inline-block h-2.5 w-2.5 rounded-full ${stageCellClass(column, stage, failedAt)}`}
-                                    />
-                                  </td>
-                                ))}
+                                {STAGE_COLUMNS.map((column: StageColumn) => {
+                                  const awaiting =
+                                    column === "published" &&
+                                    stage === "awaiting_confirm";
+                                  return (
+                                    <td
+                                      key={column}
+                                      className="px-2 py-1.5 text-center"
+                                    >
+                                      <i
+                                        title={
+                                          awaiting
+                                            ? "待确认"
+                                            : STAGE_COLUMN_LABELS[column]
+                                        }
+                                        className={`inline-block h-2.5 w-2.5 rounded-full ${stageCellClass(column, stage, failedAt)}`}
+                                      />
+                                      {awaiting && (
+                                        <span className="ml-1 align-middle text-xs text-honey-700">
+                                          待确认
+                                        </span>
+                                      )}
+                                    </td>
+                                  );
+                                })}
                               </tr>
                             );
                           })}
@@ -559,7 +579,14 @@ export default function Distributions() {
                               {target.account?.name ?? "未知账号"}
                             </span>
                             <span>{targetStatusLabel(target.status)}</span>
-                            {job && <span>{jobStatusLabel(job.status)}</span>}
+                            {job &&
+                              (job.bot_state === "awaiting_confirm" ? (
+                                <span className="text-honey-700">
+                                  待确认（平台草稿箱）
+                                </span>
+                              ) : (
+                                <span>{jobStatusLabel(job.status)}</span>
+                              ))}
                             {job?.bot_state === "awaiting_confirm" && (
                               <Link
                                 className="text-brand-700 hover:underline"
