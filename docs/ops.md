@@ -495,3 +495,261 @@ bot 的 42 个测试在仓库根 `bot/` 下，复用后端 uv 环境提供的 fa
 ```bash
 cd backend && uv run pytest ../bot -q
 ```
+
+## 16. 备份、恢复与告警
+
+生产环境：`81.70.51.191` / `opt/newmedia`（`sudo docker compose`，80 端口由服务器本地 override 提供）。
+相关文件：`scripts/backup.sh`、`scripts/restore.sh`、`scripts/newmedia-backup.cron`；所有备份与状态集中在
+仓库根 `backups/`（已被 `.gitignore` 忽略，不进入版本库）。
+
+### 16.1 目标与指标
+
+- **RPO**：数据库 24 小时（每日 03:40 Asia/Shanghai 全量备份）；outputs 为 7 天（每周日 04:30 备份，接受一周内的产物丢失）。
+- **RTO**：1 小时，按 16.6 的恢复演练与 16.7 的正式恢复流程，在 1 小时内完成临时库校验与正式恢复。
+- 备份用于灾难恢复、误删回滚与发版前留档，**不是**跨环境迁移工具：`.env`、密钥与外部平台凭据需另行配置。
+
+### 16.2 备份内容与位置
+
+| 对象 | 产物 | 内容 | 不包含 |
+| --- | --- | --- | --- |
+| 数据库 | `backups/db/newmedia-<UTC时间戳>.dump` | `pg_dump -Fc` 自定义格式：schema、全部租户业务数据、`alembic_version` | 数据库角色/权限（恢复用 `--no-owner --no-privileges`，角色由镜像初始化提供） |
+| outputs | `backups/outputs/outputs-<UTC时间戳>.tar.gz` | `outputs` 卷内 `/data/outputs` 全部文件（项目媒体、技能/对话产物、bot 截图） | `.env`、`browser-profiles` 登录态 |
+| 状态 | `backups/last-status.json` | 见下方字段，每次执行覆盖写 | 历史记录（历史在日志里） |
+
+状态文件字段：`status`（`ok|failed`）、`kind`（`db|outputs`）、`file`（产物绝对路径）、`size_bytes`、
+`duration_seconds`、`finished_at`（UTC ISO8601）、`error`（成功时为空）。写入方式是先写
+`last-status.json.tmp` 再原子替换，容器不会读到半个 JSON。
+
+**不备份的内容**（需要时另行处理）：
+
+- `.env` 与其中所有密钥（`JWT_SECRET`、`MASTER_KEY`、`ALERT_WEBHOOK_URL` 等）：单独走密钥管理，禁止放进备份归档。
+- Docker 镜像：由仓库 `backend/Dockerfile` 与 compose 重建，不占备份空间。
+- Redis：只承载队列、限流计数与 arq 元数据，丢失后重新入队/重新登录即可，不做持久化备份。
+- `browser-profiles` 卷：扫码登录态（cookie），丢失后需在账号页重新扫码（见 15.2）。
+- 宿主机 nginx override、TLS 证书：由服务器本地维护，另行备份。
+
+**保留策略**：数据库 14 天、outputs 28 天，超期文件由 `backup.sh` 用
+`find -mtime +N -delete` 自动删除；可用 `DB_RETENTION_DAYS` / `OUTPUTS_RETENTION_DAYS` 覆盖。
+**状态文件只记录最近一次执行**：周日 outputs 备份失败后，次日数据库备份成功会把状态覆盖回 `ok`；
+失败事实仍保留在 `/var/log/newmedia-backup.log` 与当时的 webhook 中，排查时以日志为准。
+
+### 16.3 权限（刻意设计，请勿“修复”）
+
+| 路径 | 权限 | 原因 |
+| --- | --- | --- |
+| `backups/` | `0755` | 容器内 `appuser`（uid 10001）需要**穿越**该目录读取状态文件；`backup.sh` 每次运行都会 `chmod 755` |
+| `backups/last-status.json` | `0644` | api/worker 以只读方式挂载 `./backups:/backups:ro` 并读取状态；内容不含任何凭据 |
+| `backups/db/`、`backups/outputs/` | `0700` | 仅 root/部署用户可进入，容器无法穿越 |
+| `*.dump`、`*.tar.gz` | `0600` | 备份数据最小可见范围，属主为执行脚本的用户（生产为 root） |
+
+因此 `backups/` 顶层与 `last-status.json` **不能**改回 `0700/0600`：否则 worker 读取状态会得到
+`unreadable`，通知中心持续报“备份失败”。反过来，dump/归档也不应放宽到 `0644`。
+
+### 16.4 首次安装（生产，需要 sudo）
+
+```bash
+cd /opt/newmedia
+sudo mkdir -p backups && sudo chmod 755 backups   # backup.sh 首次运行也会自动设成 755/0700/0644
+sudo chmod +x scripts/backup.sh scripts/restore.sh
+date   # 确认主机时区：UTC 主机直接使用模板；CST 主机按下方说明改两行
+sudo install -m 644 -o root -g root scripts/newmedia-backup.cron /etc/cron.d/newmedia-backup
+sudo touch /var/log/newmedia-backup.log
+sudo chmod 600 /var/log/newmedia-backup.log
+sudo /opt/newmedia/scripts/backup.sh db           # 手动跑一次
+cat /opt/newmedia/backups/last-status.json
+```
+
+- cron 文件名必须是 `/etc/cron.d/newmedia-backup`：**不能带点**（cron 会忽略 `cron.d` 下含 `.` 的文件），权限 `0644`、属主 `root:root`。
+- 模板内的命令写绝对路径 `/opt/newmedia/scripts/backup.sh`，脚本再按自身位置推导仓库根，因此从任何目录执行都正确。
+- **UTC 与 CST 主机**：模板按 UTC 主机编排——`40 19 * * *`（= 次日 03:40 CST）与 `30 20 * * 6`（= 周日 04:30 CST）。若 `date` 显示 `CST`/`Asia/Shanghai`，把两行时间改为 `40 3 * * *` 与 `30 4 * * 0`，不要同时改其他字段。
+- 修改 `/etc/cron.d/` 后无需重启 cron（cron 会自动重读）；若怀疑未生效可 `sudo systemctl restart cron`。
+- 运行依赖：`docker compose`（root 可用）、镜像 `newmedia-migrate` / `newmedia-worker` 已构建、`python3`（写状态文件用）。
+
+### 16.5 手动备份与查看状态
+
+```bash
+cd /opt/newmedia
+sudo ./scripts/backup.sh db          # 数据库全量
+sudo ./scripts/backup.sh outputs     # outputs 归档（会 docker compose run worker）
+python3 -c "import json;print(json.load(open('backups/last-status.json')))"
+sudo tail -n 50 /var/log/newmedia-backup.log
+sudo ls -lh backups/db backups/outputs
+```
+
+脚本只接受 `db|outputs` 两个参数，其他值退出码 2。成功输出以 `[backup] <UTC时间> ...完成` 结束，
+失败会写 `status=failed`、`error` 字段与退出码，并尝试投递 webhook（见 16.8）。
+`outputs` 备份需要 `newmedia-worker` 镜像存在；代码变更后先
+`sudo docker compose --profile app build migrate worker`。
+
+### 16.6 恢复演练（建议每月一次，发版后加跑）
+
+```bash
+cd /opt/newmedia
+sudo ./scripts/restore.sh "$(sudo ls -1 backups/db/*.dump | tail -n1)"
+```
+
+脚本行为：还原到临时库 `newmedia_restore_check`（开始时先删残留，`trap EXIT` 保证结束再删）→ 校验
+`alembic heads` 只有一个 head 且与临时库 `alembic_version` 一致 → 打印
+`tenants/users/projects/contents/publish_jobs` 五行行数 → 要求 `tenants >= 1` → 输出
+`恢复演练通过：alembic head=<revision>`。**全程不触碰生产库**，演练后临时库必须不存在：
+
+```bash
+docker exec newmedia-db-1 psql -U app -d postgres -tAc \
+  "SELECT 1 FROM pg_database WHERE datname='newmedia_restore_check'"   # 应无输出
+```
+
+注意：演练使用 `docker compose run migrate` 取当前代码的 head。如果拿很久以前的 dump 演练，版本不一致
+属预期（dump 确实落后于代码），应换用最新 dump；不要为此修改 dump 或跳过校验。
+
+### 16.7 正式恢复（故障时，人工执行）
+
+> **破坏性、必须人工执行，脚本不提供、也不得自动化**：恢复会用 dump 覆盖生产库，期间的新写入全部丢失。
+> 只有在确认数据库损坏或数据必须回滚时才执行，并先完成第 2 步的现场备份。
+
+1. **停止业务写入**：
+
+   ```bash
+   cd /opt/newmedia
+   sudo docker compose --profile app stop api worker bot
+   ```
+
+2. **保留现场**（成功与否都先做；失败也保留旧库）：
+
+   ```bash
+   sudo ./scripts/backup.sh db
+   ```
+
+3. **重建并导入**（`DROP DATABASE ... WITH (FORCE)` 会断开现有连接）：
+
+   ```bash
+   sudo docker compose exec -T db psql -U app -d postgres -c 'DROP DATABASE newmedia WITH (FORCE)'
+   sudo docker compose exec -T db createdb -U app newmedia
+   sudo docker compose exec -T db pg_restore -U app -d newmedia --no-owner --no-privileges \
+     < backups/db/<目标>.dump
+   ```
+
+4. **补齐迁移**（dump 早于当前代码时；已是 head 则无操作，可安全重复）：
+
+   ```bash
+   sudo docker compose --profile app run --rm migrate
+   ```
+
+5. **启动并验证**：
+
+   ```bash
+   sudo docker compose --profile app up -d --wait
+   curl -fsS http://127.0.0.1:8010/health
+   ```
+
+6. **回归确认**：登录抽查租户/项目/发布任务；重跑 16.6 演练确认 head 与行数符合预期；记录实际耗时是否满足 RTO 1 小时。
+
+`outputs` 的恢复是独立的人工步骤（覆盖同名文件，先确认目标卷状态）：
+
+```bash
+cd /opt/newmedia
+sudo docker compose --profile app run --rm -T worker sh -c 'tar -xzf - -C /data/outputs' \
+  < backups/outputs/outputs-<UTC时间戳>.tar.gz
+```
+
+### 16.8 告警
+
+备份有三条互相独立的告警路径：
+
+1. **失败即时 webhook（脚本侧）**：`backup.sh` 失败时读取环境变量或 `.env` 中的 `ALERT_WEBHOOK_URL`，
+   3 秒超时 POST，事件名 **`backup_failed`**，体含 `app/event/kind/resource_id/tenant_id/error_code`；
+   投递失败只写日志。脚本不会打印 URL 或任何凭据，`last-status.json` 也不含凭据。
+2. **每日新鲜度巡检（worker 侧）**：arq cron `backup-freshness` 每天 **05:10 UTC**（13:10 CST）读取
+   `/backups/last-status.json`；`finished_at` 超过 `BACKUP_MAX_AGE_HOURS`（默认 26 小时，给每日备份留 2 小时余量）
+   或状态非 `ok` 时调用 `report_failure(kind="backup", resource_id="last-status", error_code=<reason>)`：
+   累加 Prometheus `newmedia_run_failures_total{kind="backup",code=...}` 并投递 webhook，事件名为
+   **`run_failed`**（与应用内 Agent/工作流/媒体失败共用同一通道，用 `kind=backup` 区分）。
+   可能的 `reason`：`missing`（状态文件不存在）、`invalid`（JSON 不可解析/缺 `finished_at`）、
+   `failed`（最近一次失败）、`stale`（超过 26 小时）、`unreadable`（权限或 IO 读不到）。
+3. **通知中心**：平台管理员（且仅平台管理员）在铃铛看到 `kind=ops` 的 error 条目，标题为
+   「生产备份未更新」（`missing`/`stale`）或「生产备份失败」（`failed`/`invalid`/`unreadable`），详情说明原因
+   （`stale` 时含年龄/阈值），链接到 `/settings`。该条目与巡检共用 05:10 的判定，但按请求实时读取状态文件。
+
+**`backup_failed` 与 `run_failed` 的区别**：前者只由 `backup.sh` 失败产生，带备份类型与产物路径，没有租户，
+也不写 Prometheus 指标（指标在应用进程内）；后者是应用运行时统一失败事件，备份新鲜度也走它。
+两条都可能到达同一个 webhook，按 `event` 路由：`backup_failed` 立即排查脚本日志，`run_failed` 且
+`kind=backup` 说明巡检发现状态异常（常伴随前者的遗漏或 cron 未安装）。
+
+**开关**：上述 worker 巡检与通知中心条目都受 `BACKUP_CHECK_ENABLED` 控制。`docker-compose.yml` 中
+`BACKUP_CHECK_ENABLED: ${BACKUP_CHECK_ENABLED:-true}`，生产默认开启；直接 `uv run arq` 的裸环境默认关闭
+（`Settings.backup_check_enabled` 默认 `false`）。本地开发不想看到 ops 噪音时：
+
+```bash
+# .env 或 shell 中设置
+BACKUP_CHECK_ENABLED=false
+# compose 环境需要重建 worker 才生效
+docker compose --profile app up -d worker
+```
+
+关闭后不再有巡检、指标与通知中心条目，但 `backup.sh` 失败时的即时 `backup_failed` webhook 仍然生效；
+生产环境不要关闭。
+
+### 16.9 日志与轮转
+
+- cron 每次执行追加 `>> /var/log/newmedia-backup.log 2>&1`，文件 `0600 root:root`。
+  每行以 `[backup] <UTC ISO8601> ...` 开头；失败行含退出码，webhook 投递失败也会记一行。
+- `last-status.json` 只保留最近一次，跨天追查失败请用日志。
+- 日志不会自动轮转，需在宿主机加 logrotate（示例，按需调整周期与份数）：
+
+  ```text
+  /var/log/newmedia-backup.log {
+      weekly
+      rotate 8
+      compress
+      missingok
+      notifempty
+      copytruncate
+  }
+  ```
+
+  `copytruncate` 适配 cron 每次以 `>>` 重新打开文件的用法，无需重启 cron。
+- 容器侧细节（`docker compose run` 的输出、db 容器日志）用 `docker compose logs` 查看，不在本文件轮转范围。
+
+### 16.10 故障排查
+
+| 现象 | 检查与处置 |
+| --- | --- |
+| cron 未执行、没有新 dump | `systemctl status cron`；`sudo tail -n 100 /var/log/newmedia-backup.log`；确认 `/etc/cron.d/newmedia-backup` 权限 `0644 root:root` 且文件名不含点；`date` 核对时区与模板是否匹配 |
+| 状态 `missing` | cron 未安装或脚本从未成功运行；确认 `backups/last-status.json` 路径、`BACKUP_STATUS_PATH=/backups/last-status.json` 与挂载 |
+| 状态 `invalid` | JSON 被截断/手改；删除后重跑 `sudo ./scripts/backup.sh db`；确认 `python3` 可用（写状态依赖它） |
+| 状态 `stale` | `finished_at` 超过 26 小时：cron 停摆、主机时钟漂移或时区错；比对 `date -u` 与 `finished_at` |
+| 状态 `failed` | 读 `error` 字段与日志末尾，按具体失败原因（数据库不可达、磁盘满、镜像缺失）处理，修复后手动重跑 |
+| 状态 `unreadable`（容器内读不到） | 权限被改回 0700/0600：`chmod 755 backups && chmod 644 backups/last-status.json`；确认 compose 有 `./backups:/backups:ro`，且 api/worker 以 uid 10001 运行 |
+| `docker` 未运行 / 连接失败 | `docker compose ps`；启动 Docker daemon 后重跑；cron 环境 PATH 已由模板固定 |
+| `permission denied` 读文件或写 backups | 用 `sudo` 执行；确认属主为 root 且 `backups/db` 为 0700；不要把 dump 改成全局可读 |
+| 磁盘满、dump 变小/失败 | `df -h`、`du -sh backups/*`；临时降低保留天数或清理旧文件；`pg_dump` 写满会留下 `.tmp`，脚本退出时会清理 |
+| `python3: command not found` | 安装 python3；脚本用它写状态文件，缺失会导致失败路径也无法记录状态 |
+| pg_dump 失败 | `docker compose ps db`、`docker compose exec -T db pg_isready -U app`；确认 `DB_NAME/DB_USER` 与库名一致 |
+| outputs 备份失败 | 确认镜像存在：`docker compose --profile app build worker`；确认 `outputs` 卷已挂载到 worker 的 `/data/outputs` |
+| 演练报 alembic 版本不一致 | 用了过旧的 dump；换最新 dump。不要改 dump 或跳过校验；生产恢复后需执行 16.7 第 4 步补迁移 |
+| 巡检误报 / 通知中心一直有 ops 告警 | 检查 `last-status.json` 的 `finished_at` 与主机时间；确认挂载 `./backups:/backups:ro` 与 `BACKUP_STATUS_PATH`；确认没有把状态文件权限改小 |
+| webhook 未收到 | 检查 `.env` 的 `ALERT_WEBHOOK_URL` 是否为空；用 `curl -fsS -X POST -d '{"event":"test"}' <url>` 验证网络；确认失败发生在脚本内（应用侧事件是 `run_failed`） |
+
+### 16.11 生产上架交接（由用户执行/确认）
+
+仓库内交付完成后，生产机器还需安装 cron 并跑一次手工备份（需 sudo）：
+
+```bash
+ssh root@81.70.51.191
+cd /opt/newmedia
+git pull
+sudo mkdir -p backups && sudo chmod 755 backups
+sudo chmod +x scripts/backup.sh scripts/restore.sh
+date   # UTC 主机直接用模板；CST 主机改两行时间为 40 3 * * * / 30 4 * * 0
+sudo install -m 644 -o root -g root scripts/newmedia-backup.cron /etc/cron.d/newmedia-backup
+sudo /opt/newmedia/scripts/backup.sh db
+sudo /opt/newmedia/scripts/restore.sh "$(sudo ls -1 backups/db/*.dump | tail -n1)"
+sudo docker compose --profile app up -d --wait   # 应用新 env 与 mounts
+```
+
+确认项：
+
+- `backups/last-status.json` 为 `ok`、`size_bytes` 为正数；`/var/log/newmedia-backup.log` 有对应记录。
+- 通知中心（平台管理员）没有新增 ops 告警；`BACKUP_CHECK_ENABLED` 在生产为 `true`。
+- `docker inspect newmedia-api-1 --format '{{json .Mounts}}'` 含 `/backups`，且容器内可读：
+  `docker compose --profile app exec -T api cat /backups/last-status.json`。
+- 演练以「恢复演练通过」结束，且 `newmedia_restore_check` 已删除。

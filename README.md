@@ -8,7 +8,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | [设计文档](docs/原生AI新媒体运营系统-开发文档.md) | 总体设计与领域模型 |
-| [运维与配置手册](docs/ops.md) | 本地开发、worker、存储、pgvector、媒体、Agent/工作流/团队配置、生产部署、可观测性、测试 |
+| [运维与配置手册](docs/ops.md) | 本地开发、worker、存储、pgvector、媒体、Agent/工作流/团队配置、生产部署、可观测性、测试、备份/恢复与告警 |
 | [平台能力矩阵](docs/platforms.md) | 9 个平台的自动发布/手动导出/待接入状态与接入路线 |
 | [技能开发与治理](skills/README.md) | 技能 manifest 约定与新增技能检查清单 |
 | [Phase 0](docs/phase-0-checklist.md) · [Phase 1](docs/phase-1-checklist.md) · [Phase 3](docs/phase-3-checklist.md) | 阶段验收清单 |
@@ -71,7 +71,8 @@ make docker-down    # 停止容器，保留 pgdata 与 outputs 卷
 
 需要 `.env` 中真实的 `JWT_SECRET`、`MASTER_KEY`、`ADMIN_PASSWORD`。对外入口为
 `http://<host>:8080`，nginx 反代 `/api` 并保持 SSE 实时性。运维细节见
-[docs/ops.md §9](docs/ops.md#9-生产部署) 与 [§10 可观测性](docs/ops.md#10-可观测性)。
+[docs/ops.md §9](docs/ops.md#9-生产部署) 与 [§10 可观测性](docs/ops.md#10-可观测性)；
+备份、恢复演练与告警见 [§16 备份、恢复与告警](docs/ops.md#16-备份恢复与告警)。
 
 ## 约定
 
