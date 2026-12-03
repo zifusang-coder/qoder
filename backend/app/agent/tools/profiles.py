@@ -25,6 +25,7 @@ async def list_profiles(ctx: ToolContext, args: dict) -> ToolResult:
             "audience": profile.audience,
             "tone": profile.tone,
             "platform_focus": list(profile.platform_focus or []),
+            "content_pillars": list(profile.content_pillars or []),
             "is_active": profile.is_active,
         }
         for profile in rows
@@ -66,6 +67,7 @@ async def get_profile(ctx: ToolContext, args: dict) -> ToolResult:
                 "taboos": list(profile.taboos or []),
                 "goals": list(profile.goals or []),
                 "platform_focus": list(profile.platform_focus or []),
+                "content_pillars": list(profile.content_pillars or []),
             },
             "memories": [
                 {"kind": item.kind, "content": item.content[:500], "weight": item.weight}

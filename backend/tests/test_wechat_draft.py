@@ -1,0 +1,304 @@
+import json
+
+import respx
+from httpx import Response
+from sqlalchemy import select
+
+from app.models.base import DEFAULT_TENANT_ID
+from app.models.project import Content, ContentVersion, Project
+from app.models.publish import PlatformAccount, PublishJob
+from app.models.wechat import WechatTheme
+from app.security import encrypt_secret
+from app.services.wechat_render import render_wechat_html
+
+TOKEN_URL = "https://api.weixin.qq.com/cgi-bin/stable_token"
+DRAFT_URL = "https://api.weixin.qq.com/cgi-bin/draft/add"
+MATERIAL_URL = "https://api.weixin.qq.com/cgi-bin/material/add_material"
+
+MARKDOWN = "# 标题\n\n正文段落"
+COVER_PATH = "images/cover.png"
+CREDENTIAL = {"app_id": "wx123", "app_secret": "secret"}
+
+
+async def _seed_job(
+    db_session,
+    *,
+    account_id=None,
+    platform="wechat",
+    body=MARKDOWN,
+    meta=None,
+):
+    # sqlite 会话开了外键：必须先落真实的 Project/Content/ContentVersion 行
+    project = Project(tenant_id=DEFAULT_TENANT_ID, title="P")
+    db_session.add(project)
+    await db_session.flush()
+    content = Content(
+        tenant_id=DEFAULT_TENANT_ID,
+        project_id=project.id,
+        platform=platform,
+        title="标题",
+    )
+    db_session.add(content)
+    await db_session.flush()
+    version = ContentVersion(
+        tenant_id=DEFAULT_TENANT_ID,
+        content_id=content.id,
+        version=1,
+        title="标题",
+        body=body,
+        meta=meta if meta is not None else {"cover": COVER_PATH},
+    )
+    db_session.add(version)
+    job = PublishJob(
+        tenant_id=DEFAULT_TENANT_ID,
+        content_id=content.id,
+        content_version=1,
+        platform=platform,
+        account_id=account_id,
+        status="draft",
+        idempotency_key=f"{content.id}:1:{platform}:{account_id or '-'}",
+    )
+    db_session.add(job)
+    await db_session.commit()
+    return job
+
+
+async def _seed_account(db_session, *, meta=None):
+    account = PlatformAccount(
+        tenant_id=DEFAULT_TENANT_ID,
+        platform="wechat",
+        name=f"草稿号-{respx.__version__}",
+        credential_enc=encrypt_secret(json.dumps(CREDENTIAL)),
+        status="active",
+        meta=meta if meta is not None else {"author": "作者甲"},
+    )
+    db_session.add(account)
+    await db_session.commit()
+    return account
+
+
+def _draft_requests():
+    # 遍历 respx.calls 找到 draft/add 请求（get_call(函数) 过滤不直观，弃用）
+    return [
+        call
+        for call in respx.calls
+        if str(call.request.url).startswith(DRAFT_URL)
+    ]
+
+
+def _mock_wechat_ok():
+    respx.post(TOKEN_URL).mock(return_value=Response(200, json={"access_token": "T0"}))
+    material_route = respx.post(MATERIAL_URL).mock(
+        return_value=Response(200, json={"media_id": "THUMB", "url": "https://x/1.png"})
+    )
+    draft_route = respx.post(DRAFT_URL).mock(
+        return_value=Response(200, json={"media_id": "DRAFT1"})
+    )
+    return material_route, draft_route
+
+
+# --- render -----------------------------------------------------------------
+
+
+def test_render_wechat_html_default_tokens():
+    html = render_wechat_html(MARKDOWN, {})
+    assert "<h1" in html
+    assert "font-size:15px" in html
+    assert "color:#111827" in html  # heading
+    assert html.startswith("<section")
+    assert (
+        'style="margin:32px 0 16px;font-size:24px;font-weight:700;'
+        'line-height:1.4;color:#111827;"' in html
+    )
+
+
+def test_render_wechat_html_custom_tokens():
+    html = render_wechat_html(
+        MARKDOWN,
+        {"fontSize": "17px", "lineHeight": "2", "color": "#0f172a", "headingColor": "#0f766e"},
+    )
+    assert "font-size:17px" in html
+    assert "color:#0f766e" in html
+
+
+# --- endpoint ---------------------------------------------------------------
+
+
+@respx.mock
+async def test_wechat_draft_endpoint(client, db_session, tmp_path):
+    from app.main import app
+    from app.storage import LocalStorage, get_storage
+
+    storage = LocalStorage(tmp_path)
+    account = await _seed_account(db_session)
+    job = await _seed_job(db_session, account_id=account.id)
+    content = (
+        await db_session.execute(
+            select(Content).where(Content.id == job.content_id)
+        )
+    ).scalar_one()
+    storage.save_bytes(str(content.project_id), COVER_PATH, b"\x89PNGfake")
+    app.dependency_overrides[get_storage] = lambda: storage
+    try:
+        material_route, draft_route = _mock_wechat_ok()
+
+        resp = await client.post(f"/api/publish/jobs/{job.id}/wechat-draft", json={})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["external_id"] == "DRAFT1"
+
+        # 取 draft/add 请求体断言
+        requests = _draft_requests()
+        assert len(requests) == 1
+        assert draft_route.call_count == 1
+        assert material_route.call_count == 1  # 封面上传
+        article = json.loads(requests[0].request.content)["articles"][0]
+        assert article["title"] == "标题"
+        assert article["thumb_media_id"] == "THUMB"
+        assert "font-size:15px" in article["content"]
+        assert article["content"].startswith("<section")
+        assert article["author"] == "作者甲"
+
+        job_id = job.id
+        db_session.expire_all()
+        stored = (
+            await db_session.execute(
+                select(PublishJob).where(PublishJob.id == job_id)
+            )
+        ).scalar_one()
+        assert stored.external_id == "DRAFT1"
+        assert stored.status == "draft"  # 一键草稿不改任务状态
+    finally:
+        app.dependency_overrides.pop(get_storage, None)
+
+
+@respx.mock
+async def test_wechat_draft_with_theme_tokens(client, db_session, tmp_path):
+    from app.main import app
+    from app.storage import LocalStorage, get_storage
+
+    theme = WechatTheme(
+        tenant_id=DEFAULT_TENANT_ID,
+        name="青绿主题",
+        tokens={"fontSize": "17px", "headingColor": "#0f766e"},
+    )
+    db_session.add(theme)
+    await db_session.commit()
+
+    storage = LocalStorage(tmp_path)
+    account = await _seed_account(db_session, meta={"author": "作者甲", "thumb_media_id": "T0"})
+    job = await _seed_job(db_session, account_id=account.id, meta={})
+    app.dependency_overrides[get_storage] = lambda: storage
+    try:
+        _, draft_route = _mock_wechat_ok()
+
+        resp = await client.post(
+            f"/api/publish/jobs/{job.id}/wechat-draft", json={"theme_id": str(theme.id)}
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["external_id"] == "DRAFT1"
+        assert draft_route.call_count == 1
+
+        article = json.loads(_draft_requests()[0].request.content)["articles"][0]
+        assert "font-size:17px" in article["content"]
+        assert "color:#0f766e" in article["content"]
+        assert "font-size:15px" not in article["content"]
+    finally:
+        app.dependency_overrides.pop(get_storage, None)
+
+
+@respx.mock
+async def test_wechat_draft_unknown_theme_returns_404(client, db_session):
+    account = await _seed_account(db_session)
+    job = await _seed_job(db_session, account_id=account.id)
+
+    resp = await client.post(
+        f"/api/publish/jobs/{job.id}/wechat-draft",
+        json={"theme_id": "00000000-0000-0000-0000-0000000000ff"},
+    )
+    assert resp.status_code == 404
+    assert resp.json()["code"] == "not_found"
+    assert _draft_requests() == []
+
+
+@respx.mock
+async def test_wechat_draft_non_wechat_platform_returns_409(client, db_session):
+    job = await _seed_job(db_session, platform="xiaohongshu")
+
+    resp = await client.post(f"/api/publish/jobs/{job.id}/wechat-draft", json={})
+    assert resp.status_code == 409
+    assert resp.json()["code"] == "platform_mismatch"
+
+
+@respx.mock
+async def test_wechat_draft_without_account_returns_409(client, db_session):
+    job = await _seed_job(db_session, account_id=None)
+
+    resp = await client.post(f"/api/publish/jobs/{job.id}/wechat-draft", json={})
+    assert resp.status_code == 409
+    assert resp.json()["code"] == "account_missing"
+
+
+@respx.mock
+async def test_wechat_draft_neither_cover_nor_thumb_returns_409(client, db_session, tmp_path):
+    from app.main import app
+    from app.storage import LocalStorage, get_storage
+
+    storage = LocalStorage(tmp_path)
+    account = await _seed_account(db_session, meta={})
+    job = await _seed_job(db_session, account_id=account.id, meta={})
+    app.dependency_overrides[get_storage] = lambda: storage
+    try:
+        respx.post(TOKEN_URL).mock(
+            return_value=Response(200, json={"access_token": "T0"})
+        )
+        draft_route = respx.post(DRAFT_URL).mock(
+            return_value=Response(200, json={"media_id": "DRAFT1"})
+        )
+
+        resp = await client.post(f"/api/publish/jobs/{job.id}/wechat-draft", json={})
+        assert resp.status_code == 409
+        body = resp.json()
+        assert body["code"] == "account_misconfigured"
+        assert "封面" in body["message"]
+        assert draft_route.call_count == 0
+    finally:
+        app.dependency_overrides.pop(get_storage, None)
+
+
+@respx.mock
+async def test_wechat_draft_errcode_returns_502(client, db_session, tmp_path):
+    from app.main import app
+    from app.storage import LocalStorage, get_storage
+
+    storage = LocalStorage(tmp_path)
+    account = await _seed_account(
+        db_session, meta={"author": "作者甲", "thumb_media_id": "T0"}
+    )
+    job = await _seed_job(db_session, account_id=account.id, meta={})
+    app.dependency_overrides[get_storage] = lambda: storage
+    try:
+        respx.post(TOKEN_URL).mock(
+            return_value=Response(200, json={"access_token": "T0"})
+        )
+        respx.post(DRAFT_URL).mock(
+            return_value=Response(200, json={"errcode": 45009, "errmsg": "reach limit"})
+        )
+
+        resp = await client.post(f"/api/publish/jobs/{job.id}/wechat-draft", json={})
+        assert resp.status_code == 502
+        body = resp.json()
+        assert body["code"] == "publish_failed"
+        assert "45009" in body["message"]
+        assert "T0" not in resp.text
+        assert "secret" not in resp.text
+
+        job_id = job.id
+        db_session.expire_all()
+        stored = (
+            await db_session.execute(
+                select(PublishJob).where(PublishJob.id == job_id)
+            )
+        ).scalar_one()
+        assert stored.external_id == ""
+    finally:
+        app.dependency_overrides.pop(get_storage, None)

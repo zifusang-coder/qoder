@@ -101,6 +101,7 @@ def build_registry() -> ToolRegistry:
         projects,
         publish,
         skills,
+        topics,
     )
 
     registry = ToolRegistry()
@@ -114,6 +115,7 @@ def build_registry() -> ToolRegistry:
         skills,
         media,
         publish,
+        topics,
     ):
         registry.register_all(module.SPECS)
     return registry

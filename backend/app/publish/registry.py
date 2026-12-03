@@ -65,6 +65,7 @@ _SPECS: dict[str, PlatformSpec] = {
             "thumb_media_id",
             "need_open_comment",
             "only_fans_can_comment",
+            "metrics_capability",
         ),
         note="使用公众号草稿接口，发布前需配置封面素材 ID",
     ),
@@ -99,9 +100,19 @@ _SPECS: dict[str, PlatformSpec] = {
         key="xiaohongshu",
         label="小红书",
         content_capabilities=MappingProxyType(
-            {"note": CAP_MANUAL, "article": CAP_MANUAL}
+            {"note": CAP_AUTO, "article": CAP_MANUAL}
         ),
-        note="导出素材包后手动发布",
+        credential_fields=(
+            CredentialField(
+                "bot_session",
+                "bot 会话",
+                secret=False,
+                required=False,
+                placeholder="扫码后自动生成",
+            ),
+        ),
+        meta_fields=("browser_enabled", "session_expires_at"),
+        note="笔记经浏览器机器人扫码登录后自动发布",
     ),
     "zhihu": PlatformSpec(
         key="zhihu",
@@ -113,17 +124,37 @@ _SPECS: dict[str, PlatformSpec] = {
         key="kuaishou",
         label="快手",
         content_capabilities=MappingProxyType(
-            {"video": CAP_MANUAL, "note": CAP_MANUAL}
+            {"video": CAP_AUTO, "note": CAP_MANUAL}
         ),
-        note="导出素材包后手动发布",
+        credential_fields=(
+            CredentialField(
+                "bot_session",
+                "bot 会话",
+                secret=False,
+                required=False,
+                placeholder="扫码后自动生成",
+            ),
+        ),
+        meta_fields=("browser_enabled", "session_expires_at"),
+        note="视频经浏览器机器人扫码登录后自动发布",
     ),
     "channels": PlatformSpec(
         key="channels",
         label="视频号",
         content_capabilities=MappingProxyType(
-            {"video": CAP_MANUAL, "article": CAP_MANUAL}
+            {"video": CAP_AUTO, "article": CAP_MANUAL}
         ),
-        note="导出素材包后手动发布",
+        credential_fields=(
+            CredentialField(
+                "bot_session",
+                "bot 会话",
+                secret=False,
+                required=False,
+                placeholder="扫码后自动生成",
+            ),
+        ),
+        meta_fields=("browser_enabled", "session_expires_at"),
+        note="视频经浏览器机器人扫码登录后自动发布",
     ),
     "baijiahao": PlatformSpec(
         key="baijiahao",
@@ -138,8 +169,18 @@ _SPECS: dict[str, PlatformSpec] = {
     "bilibili": PlatformSpec(
         key="bilibili",
         label="B站",
-        content_capabilities=MappingProxyType({"video": CAP_PENDING}),
-        note="暂无官方发布接口，可先保存账号",
+        content_capabilities=MappingProxyType({"video": CAP_AUTO}),
+        credential_fields=(
+            CredentialField(
+                "bot_session",
+                "bot 会话",
+                secret=False,
+                required=False,
+                placeholder="扫码后自动生成",
+            ),
+        ),
+        meta_fields=("browser_enabled", "session_expires_at"),
+        note="视频经浏览器机器人扫码登录后自动发布",
     ),
 }
 

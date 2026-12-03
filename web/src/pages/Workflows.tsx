@@ -8,7 +8,7 @@ import type {
   TemplateSummary,
   WorkflowSummary,
 } from "../types/workflow";
-import { canEditWorkflow, runStatusLabel } from "../workflows";
+import { canDeleteWorkflow, canEditWorkflow, runStatusLabel } from "../workflows";
 
 function timestamp(value: string | null): string {
   if (!value) return "—";
@@ -21,6 +21,8 @@ export default function Workflows() {
   const queryClient = useQueryClient();
   const { user: me } = useAuth();
   const editable = me ? canEditWorkflow(me.role) : false;
+  const deletable = me ? canDeleteWorkflow(me.role) : false;
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [templateKey, setTemplateKey] = useState("");
@@ -67,6 +69,20 @@ export default function Workflows() {
     onError: (err) => setError(errorText(err)),
   });
 
+  const remove = useMutation({
+    // DELETE /workflows/{id} 是软归档：列表隐藏，运行历史与审计保留。
+    mutationFn: (workflowId: string) =>
+      api<void>(`/workflows/${workflowId}`, { method: "DELETE" }),
+    onSuccess: (_data, workflowId) => {
+      setConfirmDeleteId(null);
+      queryClient.setQueryData<WorkflowSummary[]>(["workflows"], (items) =>
+        items?.filter((item) => item.id !== workflowId),
+      );
+      void queryClient.invalidateQueries({ queryKey: ["workflows"] });
+    },
+    onError: (err) => setError(errorText(err)),
+  });
+
   function submitCreate(event: FormEvent) {
     event.preventDefault();
     if (!name.trim()) {
@@ -108,27 +124,28 @@ export default function Workflows() {
       )}
 
       <section className="card overflow-hidden">
-        <table className="w-full text-sm">
-          <thead className="bg-paper text-left text-xs text-ink-500">
+        <table className="table1 w-full">
+          <thead className="text-left">
             <tr>
               <th className="px-4 py-3 font-medium">名称</th>
               <th className="px-4 py-3 font-medium">版本</th>
               <th className="px-4 py-3 font-medium">下次定时</th>
               <th className="px-4 py-3 font-medium">最近运行</th>
               <th className="px-4 py-3 font-medium">创建人</th>
+              <th className="px-4 py-3 font-medium">操作</th>
             </tr>
           </thead>
           <tbody>
             {workflows.isLoading && (
               <tr>
-                <td className="px-4 py-6 text-ink-500" colSpan={5}>
+                <td className="px-4 py-6 text-ink-500" colSpan={6}>
                   加载中…
                 </td>
               </tr>
             )}
             {workflows.data?.length === 0 && (
               <tr>
-                <td className="px-4 py-6 text-ink-500" colSpan={5}>
+                <td className="px-4 py-6 text-ink-500" colSpan={6}>
                   还没有工作流。
                 </td>
               </tr>
@@ -165,6 +182,37 @@ export default function Workflows() {
                   )}
                 </td>
                 <td className="px-4 py-3 text-ink-500">{workflow.created_by}</td>
+                <td className="px-4 py-3">
+                  {deletable &&
+                    (confirmDeleteId === workflow.id ? (
+                      <span className="flex flex-wrap items-center gap-2 text-xs text-coral-600">
+                        归档后从列表隐藏，运行历史与审计保留
+                        <button
+                          type="button"
+                          className="rounded bg-coral-600 px-2 py-1 text-xs font-medium text-white hover:bg-coral-700 disabled:opacity-50"
+                          disabled={remove.isPending}
+                          onClick={() => remove.mutate(workflow.id)}
+                        >
+                          {remove.isPending ? "删除中…" : "确认删除"}
+                        </button>
+                        <button
+                          type="button"
+                          className="rounded px-2 py-1 text-xs text-ink-500 hover:text-ink-900"
+                          onClick={() => setConfirmDeleteId(null)}
+                        >
+                          取消
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="rounded border border-coral-100 px-3 py-1.5 text-xs text-coral-600 hover:border-coral-600"
+                        onClick={() => setConfirmDeleteId(workflow.id)}
+                      >
+                        删除
+                      </button>
+                    ))}
+                </td>
               </tr>
             ))}
           </tbody>

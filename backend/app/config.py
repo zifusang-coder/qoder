@@ -71,6 +71,15 @@ class Settings(BaseSettings):
     workflow_approval_ttl_hours: int = 24
     workflow_max_active_runs_per_user: int = 2
     workflow_run_stale_seconds: int = 300
+    # 热榜抓取 Cookie（可选）：微博/知乎主端点需要登录态时注入请求头
+    trends_weibo_cookie: str = ""
+    trends_zhihu_cookie: str = ""
+    # 可选聚合热榜源（如 RSSHub）：配置 URL 后启用，token 以 Bearer 头携带
+    trends_aggregator_url: str = ""
+    trends_aggregator_token: str = ""
+    # 发布机器人（publisher-bot）服务：api/worker 经 BOT_URL 调用，BOT_TOKEN 为 Bearer 令牌
+    bot_url: str = "http://127.0.0.1:8090"
+    bot_token: str = ""
 
     @model_validator(mode="after")
     def _reject_dev_secrets_outside_dev(self) -> "Settings":

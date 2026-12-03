@@ -46,7 +46,7 @@ async def test_pending_platform_execute_returns_409(client):
 
 
 async def test_manual_platform_execute_returns_409(client):
-    content = await _content(client, platform="xiaohongshu", kind="note")
+    content = await _content(client, platform="zhihu", kind="article")
     job = await _approved_job(client, content)
 
     response = await client.post(
@@ -58,7 +58,7 @@ async def test_manual_platform_execute_returns_409(client):
 
 
 async def test_manual_export_still_works(client):
-    content = await _content(client, platform="xiaohongshu", kind="note")
+    content = await _content(client, platform="zhihu", kind="article")
     job = await _approved_job(client, content)
 
     response = await client.post(

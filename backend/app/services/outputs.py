@@ -18,13 +18,27 @@ def prepare_inputs(skill: LoadedSkill, inputs: dict, tenant_id: str) -> dict:
     return prepared
 
 
+def _relative(value: str, outputs_root: Path) -> str:
+    path = Path(str(value))
+    try:
+        return str(path.resolve().relative_to(outputs_root.resolve()))
+    except ValueError:
+        return str(value)
+
+
 def public_output_data(data: dict | None, outputs_root: Path) -> dict | None:
     """把 outputs 内的绝对路径转为相对路径，避免向客户端泄露部署目录。"""
-    if not data or "path" not in data:
+    if not data:
         return data
-    path = Path(str(data["path"]))
-    try:
-        rel = path.resolve().relative_to(outputs_root.resolve())
-    except ValueError:
-        return data
-    return {**data, "path": str(rel)}
+    result = dict(data)
+    if "path" in result:
+        result["path"] = _relative(result["path"], outputs_root)
+    cards = result.get("cards")
+    if isinstance(cards, list):
+        result["cards"] = [
+            {**card, "path": _relative(card["path"], outputs_root)}
+            if isinstance(card, dict) and "path" in card
+            else card
+            for card in cards
+        ]
+    return result

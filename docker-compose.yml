@@ -16,6 +16,13 @@ x-app-env: &app-env
   OUTPUTS_DIR: /data/outputs
   METRICS_TOKEN: ${METRICS_TOKEN:-}
   ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+  # 热榜抓取可选项：官方源 Cookie 与聚合源（如 RSSHub）接入
+  TRENDS_WEIBO_COOKIE: ${TRENDS_WEIBO_COOKIE:-}
+  TRENDS_ZHIHU_COOKIE: ${TRENDS_ZHIHU_COOKIE:-}
+  TRENDS_AGGREGATOR_URL: ${TRENDS_AGGREGATOR_URL:-}
+  TRENDS_AGGREGATOR_TOKEN: ${TRENDS_AGGREGATOR_TOKEN:-}
+  # 发布机器人（publisher-bot）：api/worker 内部访问地址；令牌由 bot 服务单独透传
+  BOT_URL: http://bot:8090
 
 services:
   db:
@@ -108,6 +115,36 @@ services:
       retries: 3
       start_period: 30s
 
+  # 发布机器人：同镜像运 bot.main:app，不对外暴露端口，仅容器网络内访问
+  bot:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["uvicorn", "bot.main:app", "--host", "0.0.0.0", "--port", "8090"]
+    environment:
+      <<: *app-env
+      BOT_TOKEN: ${BOT_TOKEN:-}
+      BROWSER_PROFILES_DIR: /data/browser-profiles
+      OUTPUTS_DIR: /data/outputs
+    volumes:
+      - outputs:/data/outputs
+      - browser-profiles:/data/browser-profiles
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
   web:
     profiles: ["app"]
     build:
@@ -127,3 +164,5 @@ services:
 volumes:
   pgdata:
   outputs:
+  # publisher-bot 的浏览器登录态持久化目录（browser-profiles）
+  browser-profiles:

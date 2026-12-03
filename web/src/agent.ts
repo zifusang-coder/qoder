@@ -199,6 +199,20 @@ export function canRetryRun(status: string, role: Role): boolean {
   return canWrite(role) && (status === "failed" || status === "cancelled");
 }
 
+/**
+ * 与 DELETE /agent/runs/{id} 一致：只有已结束的运行可删，且仅限创建人
+ * 本人或管理员以上角色。
+ */
+export function canDeleteRun(
+  run: Pick<AgentRun, "status" | "user_id">,
+  viewer: Pick<Me, "id" | "role">,
+): boolean {
+  return (
+    isRunTerminal(run.status) &&
+    (viewer.id === run.user_id || isAdmin(viewer.role))
+  );
+}
+
 export function usageTokens(
   usage: Partial<Record<"prompt_tokens" | "completion_tokens" | "steps", number>>,
 ): number {

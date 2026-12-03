@@ -24,6 +24,7 @@ from app.models.workflow import (
 )
 from app.services.alerts import report_failure
 from app.services.audit import record_best_effort
+from app.services.topics import audit_cleanup, cleanup_run_topics
 from app.workflow import approvals
 
 logger = logging.getLogger(__name__)
@@ -238,8 +239,18 @@ async def cancel_run(
             .execution_options(synchronize_session=False)
         )
     await _interrupt_nodes(session, run.id)
+    deleted = await cleanup_run_topics(
+        session, run_id=run.id, tenant_id=run.tenant_id
+    )
     await session.commit()
     await _audit(session, run.id, run.tenant_id, "workflow.run.cancel", actor)
+    await audit_cleanup(
+        session,
+        run_id=run.id,
+        tenant_id=run.tenant_id,
+        deleted=deleted,
+        reason="cancelled",
+    )
     return True
 
 
@@ -305,8 +316,18 @@ async def fail_waiting_run(
     await _close_children(session, run.id, moment, message)
     # waiting 节点已经落 denied；这里只兜底可能残留的 running 节点。
     await _interrupt_nodes(session, run.id)
+    deleted = await cleanup_run_topics(
+        session, run_id=run.id, tenant_id=run.tenant_id
+    )
     await session.commit()
     await _audit(session, run.id, run.tenant_id, "workflow.run.reject", actor)
+    await audit_cleanup(
+        session,
+        run_id=run.id,
+        tenant_id=run.tenant_id,
+        deleted=deleted,
+        reason="rejected",
+    )
     return True
 
 
@@ -392,6 +413,9 @@ async def resume_run(
             error_message="",
             finished_at=None,
             heartbeat_at=moment,
+            # 失败的运行允许先归档；续跑会把它重新变为活跃运行，必须取消归档，
+            # 否则它会从默认列表中消失，成为看不见的活跃运行。
+            archived_at=None,
         )
         .execution_options(synchronize_session=False)
     )

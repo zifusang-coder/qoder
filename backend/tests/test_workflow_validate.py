@@ -1,6 +1,7 @@
 import copy
 
 from app.agent.registry import get_tool_registry
+from app.workflow.templates import TEMPLATES, get_template
 from app.workflow.validate import check_structure, validate_publish
 
 
@@ -165,3 +166,72 @@ def test_size_limit_is_enforced():
     assert publish(raw).ok is True
     raw["nodes"][1]["data"]["args"] = {"note": "x" * (300 * 1024)}
     assert "size_exceeded" in codes(publish(raw))
+
+
+def test_hot_topic_template_is_valid():
+    template = get_template("hot_topic_launch")
+    assert template is not None
+    assert [param["key"] for param in template.parameters] == ["keyword"]
+    result = validate_publish(
+        template.graph, registry=get_tool_registry(), skill_ids=set()
+    )
+    assert result.ok, [issue.message for issue in result.issues]
+    assert any(
+        node["type"] == "review" for node in template.graph["nodes"]
+    )
+    agent_tools = [
+        node["data"].get("tools", [])
+        for node in template.graph["nodes"]
+        if node["type"] == "agent"
+    ]
+    assert any("trend.list" in tools for tools in agent_tools)
+
+    nodes = template.graph["nodes"]
+    assert [node["id"] for node in nodes] == [
+        "in",
+        "pick",
+        "confirm",
+        "write",
+        "review",
+        "draft",
+        "out",
+    ]
+    assert [node["type"] for node in nodes] == [
+        "input",
+        "agent",
+        "review",
+        "agent",
+        "review",
+        "tool",
+        "output",
+    ]
+    assert template.graph["edges"] == [
+        {"source": "in", "target": "pick"},
+        {"source": "pick", "target": "confirm"},
+        {"source": "confirm", "target": "write"},
+        {"source": "write", "target": "review"},
+        {"source": "review", "target": "draft"},
+        {"source": "draft", "target": "out"},
+    ]
+
+    pick = nodes[1]["data"]
+    assert pick["tools"] == [
+        "trend.list",
+        "topic.list",
+        "topic.create",
+        "profile.*",
+    ]
+    assert pick["budget"] == {"max_steps": 10, "max_tool_calls": 5}
+    write = nodes[3]["data"]
+    assert "{{inputs.keyword}}" in write["goal"]
+    assert "{{nodes.pick.output.result_text}}" in write["goal"]
+    assert write["tools"] == ["profile.*", "content.list"]
+    assert write["budget"] == {"max_steps": 12, "max_tool_calls": 4}
+    draft = nodes[5]["data"]
+    assert draft["tool"] == "project.create"
+    assert draft["args"] == {"title": "{{inputs.keyword}}"}
+
+
+def test_template_keys_unique():
+    keys = [template.key for template in TEMPLATES]
+    assert len(keys) == len(set(keys))

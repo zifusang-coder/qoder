@@ -8,9 +8,11 @@ import Accounts from "./pages/Accounts";
 import Analytics from "./pages/Analytics";
 import Assistant from "./pages/Assistant";
 import Audit from "./pages/Audit";
+import Billing from "./pages/Billing";
 import Calendar from "./pages/Calendar";
 import ChangePassword from "./pages/ChangePassword";
 import Chat from "./pages/Chat";
+import Distributions from "./pages/Distributions";
 import Login from "./pages/Login";
 import Profiles from "./pages/Profiles";
 import ProjectDetail from "./pages/ProjectDetail";
@@ -21,6 +23,7 @@ import Team from "./pages/Team";
 import TeamRoles from "./pages/TeamRoles";
 import TeamRunDetailPage from "./pages/TeamRunDetail";
 import Tenants from "./pages/Tenants";
+import Topics from "./pages/Topics";
 import Workflows from "./pages/Workflows";
 
 const WorkflowEditor = lazy(() => import("./pages/WorkflowEditor"));
@@ -97,11 +100,13 @@ export default function App() {
             }
           />
           <Route path="/profiles" element={<Profiles />} />
+          <Route path="/topics" element={<Topics />} />
           <Route path="/projects" element={<Projects />} />
           <Route path="/projects/:id" element={<ProjectDetail />} />
           <Route path="/accounts" element={<Accounts />} />
           <Route path="/calendar" element={<Calendar />} />
           <Route path="/publish" element={<Publish />} />
+          <Route path="/distributions" element={<Distributions />} />
           <Route path="/analytics" element={<Analytics />} />
           <Route
             path="/settings"
@@ -132,6 +137,14 @@ export default function App() {
             element={
               <RequireRole minRole="admin">
                 <Audit />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="/billing"
+            element={
+              <RequireRole minRole="admin">
+                <Billing />
               </RequireRole>
             }
           />

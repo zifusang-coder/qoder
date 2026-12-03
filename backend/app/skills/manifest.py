@@ -29,6 +29,7 @@ class SkillManifest:
     llm_tier: str = "standard"
     temperature: float = 0.7
     tools: list[str] = field(default_factory=lambda: ["llm"])
+    imagegen: bool = False
     postprocess: str | None = None
     postprocess_timeout: float = 30.0
     cost_estimate_tokens: int = 0
@@ -131,6 +132,10 @@ def load_skill(skill_dir: Path) -> LoadedSkill:
         if not target.is_file():
             raise ManifestError(f"{skill_id}: 引用文件不存在 references/{ref}")
 
+    raw_imagegen = data.get("imagegen", False)
+    if not isinstance(raw_imagegen, bool):
+        raise ManifestError(f"{skill_id}: imagegen 必须是布尔值")
+
     postprocess = data.get("postprocess")
     if postprocess is not None:
         if not isinstance(postprocess, str) or not postprocess.strip():
@@ -206,6 +211,7 @@ def load_skill(skill_dir: Path) -> LoadedSkill:
         llm_tier=tier,
         temperature=temperature,
         tools=tools,
+        imagegen=raw_imagegen,
         postprocess=postprocess,
         postprocess_timeout=postprocess_timeout,
         cost_estimate_tokens=cost,

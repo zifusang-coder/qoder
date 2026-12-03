@@ -62,7 +62,12 @@ async def _ctx(db_session: AsyncSession, tenant_id: str = TENANT_A) -> ToolConte
 
 
 async def _seed(db_session: AsyncSession, tenant_id: str) -> dict:
-    profile = Profile(tenant_id=tenant_id, name="主号", positioning="职场")
+    profile = Profile(
+        tenant_id=tenant_id,
+        name="主号",
+        positioning="职场",
+        content_pillars=["工具评测"],
+    )
     db_session.add(profile)
     await db_session.flush()
     db_session.add(
@@ -151,6 +156,7 @@ async def test_profile_list_and_get_are_tenant_scoped(db_session):
     listed = await _call(registry, db_session, TENANT_A, "profile.list", {})
     assert len(listed.data["items"]) == 1
     assert listed.data["items"][0]["name"] == "主号"
+    assert listed.data["items"][0]["content_pillars"] == ["工具评测"]
 
     own = await _call(
         registry,
@@ -160,6 +166,7 @@ async def test_profile_list_and_get_are_tenant_scoped(db_session):
         {"profile_id": listed.data["items"][0]["id"]},
     )
     assert own.data["profile"]["positioning"] == "职场"
+    assert own.data["profile"]["content_pillars"] == ["工具评测"]
     assert own.data["memories"][0]["content"] == "读者偏好短句"
 
 
@@ -346,7 +353,7 @@ async def test_platform_capabilities_exposes_matrix(db_session):
     )
     by_key = {item["platform"]: item for item in result.data["items"]}
     assert by_key["wechat"]["capabilities"]["article"] == "auto_publish"
-    assert by_key["xiaohongshu"]["capabilities"]["note"] == "manual_export"
+    assert by_key["xiaohongshu"]["capabilities"]["note"] == "auto_publish"
 
 
 async def test_publish_and_media_job_reads(db_session):

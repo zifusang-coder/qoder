@@ -68,7 +68,7 @@ async def _create_job(
         "content_id": content_body["id"],
         "platform": platform,
     }
-    if platform in {"wechat", "douyin", "toutiao"}:
+    if platform in {"wechat", "douyin", "toutiao", "bilibili"}:
         account = await client.post(
             "/api/accounts",
             json={
@@ -87,6 +87,9 @@ async def _create_job(
 def _credentials(platform: str) -> dict:
     if platform == "wechat":
         return {"app_id": "wx-id", "app_secret": "wx-secret"}
+    if platform == "bilibili":
+        # B站已切换为浏览器机器人发布，凭据扫码后自动生成
+        return {}
     return {
         "client_key": "ck-id",
         "client_secret": "cs-secret",

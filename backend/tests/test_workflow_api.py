@@ -15,6 +15,7 @@ from app.main import app
 from app.models.agent import AgentApproval, AgentRun, AgentStep
 from app.models.audit import AuditLog
 from app.models.base import DEFAULT_TENANT_ID
+from app.models.topic import TopicIdea
 from app.models.user import User
 from app.models.workflow import (
     Workflow,
@@ -428,6 +429,7 @@ async def test_templates_list_and_instantiate(api, db_session):
         "multi_platform_rewrite",
         "post_publish_review",
         "content_team",
+        "hot_topic_launch",
     ]
     assert all(item["parameters"] for item in listed.json())
 
@@ -1238,3 +1240,227 @@ async def test_decide_writes_spec_audit_action(api, queue, db_session):
     )
     assert "workflow.review.reject" in rejected_actions
     assert "workflow.review.approve" not in rejected_actions
+
+
+async def _archivable_run(db_session, user, *, status="succeeded"):
+    workflow = Workflow(
+        tenant_id=user.tenant_id,
+        name="归档测试",
+        created_by=user.id,
+        draft_graph={"nodes": [], "edges": []},
+    )
+    db_session.add(workflow)
+    await db_session.commit()
+    await db_session.refresh(workflow)
+    version = await publish_version(db_session, workflow)
+    run = WorkflowRun(
+        tenant_id=user.tenant_id,
+        workflow_id=workflow.id,
+        workflow_version_id=version.id,
+        trigger="manual",
+        triggered_by=user.id,
+        status=status,
+        inputs={},
+    )
+    db_session.add(run)
+    await db_session.commit()
+    await db_session.refresh(run)
+    return run
+
+
+async def test_archive_run_hides_from_default_list(api, db_session):
+    http, state = api
+    owner = await make_user(db_session)
+    state["user"] = owner
+    run = await _archivable_run(db_session, owner)
+
+    listed = (await http.get(f"/api/workflows/{run.workflow_id}/runs")).json()
+    assert any(item["id"] == str(run.id) for item in listed)
+
+    archived = await http.post(f"/api/workflow-runs/{run.id}/archive")
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["archived_at"] is not None
+
+    hidden = (await http.get(f"/api/workflows/{run.workflow_id}/runs")).json()
+    assert all(item["id"] != str(run.id) for item in hidden)
+
+    shown = (
+        await http.get(
+            f"/api/workflows/{run.workflow_id}/runs",
+            params={"include_archived": True},
+        )
+    ).json()
+    assert any(item["id"] == str(run.id) for item in shown)
+
+    restored = await http.delete(f"/api/workflow-runs/{run.id}/archive")
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["archived_at"] is None
+
+
+async def test_archive_guards(api, db_session):
+    http, state = api
+    owner = await make_user(db_session)
+    state["user"] = owner
+
+    active = await _archivable_run(db_session, owner, status="running")
+    active_resp = await http.post(f"/api/workflow-runs/{active.id}/archive")
+    assert active_resp.status_code == 409
+    assert active_resp.json()["code"] == "workflow_run_active"
+
+    done = await _archivable_run(db_session, owner)
+    not_archived = await http.delete(f"/api/workflow-runs/{done.id}/archive")
+    assert not_archived.status_code == 409
+    assert not_archived.json()["code"] == "workflow_run_not_archived"
+
+    admin = await make_user(db_session, role="admin")
+    state["user"] = admin
+    assert (await http.post(f"/api/workflow-runs/{done.id}/archive")).status_code == 200
+
+    other_editor = await make_user(db_session, role="editor")
+    state["user"] = other_editor
+    forbidden = await http.post(f"/api/workflow-runs/{done.id}/archive")
+    assert forbidden.status_code == 403
+    assert forbidden.json()["code"] == "forbidden"
+
+    foreign = await make_user(db_session, tenant_id=OTHER_TENANT)
+    state["user"] = foreign
+    assert (await http.post(f"/api/workflow-runs/{done.id}/archive")).status_code == 404
+
+
+async def test_archive_viewer_cannot_write_but_can_read_archived(api, db_session):
+    http, state = api
+    owner = await make_user(db_session)
+    state["user"] = owner
+    run = await _archivable_run(db_session, owner)
+
+    viewer = await make_user(db_session, role="viewer")
+    state["user"] = viewer
+    denied_post = await http.post(f"/api/workflow-runs/{run.id}/archive")
+    assert denied_post.status_code == 403, denied_post.text
+    assert denied_post.json()["code"] == "forbidden"
+    denied_delete = await http.delete(f"/api/workflow-runs/{run.id}/archive")
+    assert denied_delete.status_code == 403, denied_delete.text
+    assert denied_delete.json()["code"] == "forbidden"
+
+    state["user"] = owner
+    archived = await http.post(f"/api/workflow-runs/{run.id}/archive")
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["archived_at"] is not None
+
+    state["user"] = await make_user(db_session, role="viewer")
+    shown = await http.get(
+        f"/api/workflows/{run.workflow_id}/runs",
+        params={"include_archived": True},
+    )
+    assert shown.status_code == 200, shown.text
+    assert any(
+        item["id"] == str(run.id) and item["archived_at"] is not None
+        for item in shown.json()
+    )
+    default = await http.get(f"/api/workflows/{run.workflow_id}/runs")
+    assert default.status_code == 200, default.text
+    assert all(item["id"] != str(run.id) for item in default.json())
+
+
+async def test_resume_clears_archived_at(api, queue, db_session):
+    http, state = api
+    owner = await make_user(db_session)
+    state["user"] = owner
+    run = await _archivable_run(db_session, owner, status="failed")
+
+    archived = await http.post(f"/api/workflow-runs/{run.id}/archive")
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["archived_at"] is not None
+    hidden = (await http.get(f"/api/workflows/{run.workflow_id}/runs")).json()
+    assert all(item["id"] != str(run.id) for item in hidden)
+
+    resumed = await http.post(f"/api/workflow-runs/{run.id}/resume")
+    assert resumed.status_code == 200, resumed.text
+    assert resumed.json()["status"] == "queued"
+    assert resumed.json()["archived_at"] is None
+    assert queue.jobs[-1] == ("run_workflow_job", str(run.id))
+
+    await db_session.refresh(run)
+    assert run.archived_at is None
+    listed = (await http.get(f"/api/workflows/{run.workflow_id}/runs")).json()
+    assert any(item["id"] == str(run.id) for item in listed)
+
+
+async def test_cancel_cleans_topics_written_by_run(api, db_session):
+    http, state = api
+    owner = await make_user(db_session)
+    state["user"] = owner
+    workflow_id, version_id = await published(http)
+
+    run = WorkflowRun(
+        tenant_id=owner.tenant_id,
+        workflow_id=uuid.UUID(workflow_id),
+        workflow_version_id=uuid.UUID(version_id),
+        trigger="manual",
+        triggered_by=owner.id,
+        status="queued",
+        inputs={},
+    )
+    db_session.add(run)
+    await db_session.commit()
+    await db_session.refresh(run)
+
+    stale = TopicIdea(
+        tenant_id=owner.tenant_id,
+        title="待清理",
+        status="selected",
+        source_run_id=run.id,
+    )
+    db_session.add(stale)
+    await db_session.commit()
+
+    resp = await http.post(f"/api/workflow-runs/{run.id}/cancel")
+    assert resp.status_code == 200, resp.text
+
+    left = (
+        await db_session.execute(select(TopicIdea).where(TopicIdea.id == stale.id))
+    ).scalar_one_or_none()
+    assert left is None
+    actions = (
+        (
+            await db_session.execute(
+                select(AuditLog.action).where(
+                    AuditLog.resource_id == str(run.id),
+                    AuditLog.action == "topic.cleanup",
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert actions == ["topic.cleanup"]
+
+
+async def test_reject_cleans_topics_written_by_run(api, queue, db_session):
+    http, state = api
+    state["user"] = await make_user(db_session, role="admin")
+    workflow_id, _ = await published(http)
+    state["user"] = await make_user(db_session, role="editor")
+    run = (await start_run(http, workflow_id)).json()
+    _, approval = await park(db_session, run["id"])
+
+    stale = TopicIdea(
+        tenant_id=DEFAULT_TENANT_ID,
+        title="驳回选题",
+        status="selected",
+        source_run_id=uuid.UUID(run["id"]),
+    )
+    db_session.add(stale)
+    await db_session.commit()
+
+    state["user"] = await make_user(db_session, role="admin")
+    resp = await http.post(
+        f"/api/workflow-approvals/{approval.id}/decide",
+        json={"decision": "reject", "note": "不通过"},
+    )
+    assert resp.status_code == 200, resp.text
+
+    left = (
+        await db_session.execute(select(TopicIdea).where(TopicIdea.id == stale.id))
+    ).scalar_one_or_none()
+    assert left is None

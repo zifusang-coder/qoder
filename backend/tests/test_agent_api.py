@@ -16,7 +16,9 @@ from app.models.agent import (
     AgentPolicy,
     AgentRun,
     AgentStep,
+    AgentTeamEntry,
 )
+from app.models.audit import AuditLog
 from app.models.base import DEFAULT_TENANT_ID
 from app.models.project import Project
 from app.models.user import User
@@ -1631,3 +1633,143 @@ async def test_agent_approval_list_keeps_independent_runs(
     assert listing.status_code == 200, listing.text
     ids = {row["id"] for row in listing.json()}
     assert ids == {str(standalone.id), str(workflow_approval.id)}
+
+
+async def _make_terminal_run(db_session, *, creator, status="succeeded"):
+    run = AgentRun(
+        tenant_id=creator.tenant_id,
+        user_id=creator.id,
+        goal="已完成任务",
+        status=status,
+        budget={},
+        policy={},
+        finished_at=datetime.now(UTC),
+    )
+    db_session.add(run)
+    await db_session.flush()
+    step = AgentStep(
+        tenant_id=creator.tenant_id,
+        run_id=run.id,
+        step_index=1,
+        kind="llm",
+        status="ok",
+        input={},
+        output={},
+    )
+    db_session.add(step)
+    await db_session.commit()
+    await db_session.refresh(run)
+    return run, step
+
+
+async def _row_exists(db_session, model, pk) -> bool:
+    row = (
+        await db_session.execute(select(model.id).where(model.id == pk))
+    ).first()
+    return row is not None
+
+
+async def test_delete_own_terminal_run_cascades(api, db_session):
+    http, state = api
+    state["user"] = await make_user(db_session, role="editor")
+    run, step = await _make_terminal_run(db_session, creator=state["user"])
+
+    resp = await http.delete(f"/api/agent/runs/{run.id}")
+
+    assert resp.status_code == 204, resp.text
+    assert not await _row_exists(db_session, AgentRun, run.id)
+    assert not await _row_exists(db_session, AgentStep, step.id)
+    audits = (
+        await db_session.execute(
+            select(AuditLog).where(AuditLog.action == "agent.run.delete")
+        )
+    ).scalars().all()
+    assert [audit.resource_id for audit in audits] == [str(run.id)]
+    assert audits[0].detail["status"] == "succeeded"
+
+
+async def test_delete_team_run_cascades_children(api, db_session):
+    http, state = api
+    state["user"] = await make_user(db_session, role="editor")
+    parent, _ = await _make_terminal_run(db_session, creator=state["user"])
+    parent.mode = "team"
+    child = AgentRun(
+        tenant_id=parent.tenant_id,
+        user_id=parent.user_id,
+        goal="子任务",
+        status="succeeded",
+        budget={},
+        policy={},
+        parent_run_id=parent.id,
+        role="creator",
+    )
+    db_session.add(child)
+    await db_session.flush()
+    db_session.add(
+        AgentTeamEntry(
+            tenant_id=parent.tenant_id,
+            run_id=parent.id,
+            seq=1,
+            kind="message",
+            role="creator",
+            content={},
+        )
+    )
+    await db_session.commit()
+
+    resp = await http.delete(f"/api/agent/runs/{parent.id}")
+
+    assert resp.status_code == 204, resp.text
+    assert not await _row_exists(db_session, AgentRun, parent.id)
+    assert not await _row_exists(db_session, AgentRun, child.id)
+
+
+async def test_delete_active_run_conflicts(api, db_session):
+    http, state = api
+    state["user"] = await make_user(db_session, role="editor")
+    run = AgentRun(
+        tenant_id=state["user"].tenant_id,
+        user_id=state["user"].id,
+        goal="执行中任务",
+        status="running",
+        budget={},
+        policy={},
+    )
+    db_session.add(run)
+    await db_session.commit()
+
+    resp = await http.delete(f"/api/agent/runs/{run.id}")
+
+    assert resp.status_code == 409
+    assert resp.json()["code"] == "agent_run_active"
+    assert await _row_exists(db_session, AgentRun, run.id)
+
+
+async def test_delete_run_requires_creator_or_admin(api, db_session):
+    http, state = api
+    creator = await make_user(db_session, role="editor")
+    other = await make_user(db_session, role="editor")
+    run, _ = await _make_terminal_run(db_session, creator=creator)
+
+    state["user"] = other
+    denied = await http.delete(f"/api/agent/runs/{run.id}")
+    assert denied.status_code == 403
+    assert await _row_exists(db_session, AgentRun, run.id)
+
+    state["user"] = await make_user(db_session, role="admin")
+    allowed = await http.delete(f"/api/agent/runs/{run.id}")
+    assert allowed.status_code == 204, allowed.text
+    assert not await _row_exists(db_session, AgentRun, run.id)
+
+
+async def test_viewer_cannot_delete_run(api, db_session):
+    http, state = api
+    creator = await make_user(db_session, role="editor")
+    run, _ = await _make_terminal_run(db_session, creator=creator)
+
+    state["user"] = await make_user(db_session, role="viewer")
+
+    resp = await http.delete(f"/api/agent/runs/{run.id}")
+
+    assert resp.status_code == 403
+    assert await _row_exists(db_session, AgentRun, run.id)

@@ -5,6 +5,8 @@ import signal
 import sys
 from pathlib import Path
 
+from app.config import get_settings
+
 
 class ScriptError(RuntimeError):
     pass
@@ -17,6 +19,8 @@ async def run_script(
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "PYTHONIOENCODING": "utf-8",
         "LANG": "C.UTF-8",
+        # 容器内脚本的相对定位不可用，产物根目录必须显式下发
+        "OUTPUTS_DIR": str(get_settings().outputs_dir),
     }
     proc = await asyncio.create_subprocess_exec(
         sys.executable,

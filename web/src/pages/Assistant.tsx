@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router-dom";
+import EmptyState, { InlineError } from "../components/EmptyState";
 import {
   agentStatusLabel,
   artifactLabel,
@@ -9,6 +10,7 @@ import {
   canCancelRun,
   canCreateRun,
   canDecideApproval,
+  canDeleteRun,
   canRetryRun,
   firstLine,
   formatElapsed,
@@ -67,6 +69,7 @@ export default function Assistant() {
   const navigate = useNavigate();
   const [goal, setGoal] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
   const [tab, setTab] = useState<"single" | "team">("single");
@@ -137,6 +140,22 @@ export default function Assistant() {
     onSuccess: (run) => {
       setSelected(run.id);
       refresh();
+    },
+    onError: (err) => setError(errorText(err)),
+  });
+
+  const deleteRun = useMutation({
+    mutationFn: (runId: string) =>
+      api<void>(`/agent/runs/${runId}`, { method: "DELETE" }),
+    onSuccess: (_data, runId) => {
+      setConfirmDeleteId(null);
+      setSelected(null);
+      // 后端级联删除了步骤/审批/子运行，缓存里也要整条摘掉。
+      queryClient.setQueryData<AgentRun[]>(["agent-runs"], (items) =>
+        items?.filter((item) => item.id !== runId),
+      );
+      queryClient.removeQueries({ queryKey: ["agent-run", runId] });
+      void queryClient.invalidateQueries({ queryKey: ["agent-runs"] });
     },
     onError: (err) => setError(errorText(err)),
   });
@@ -334,13 +353,18 @@ export default function Assistant() {
         </section>
       )}
 
-      {error && <p className="text-sm text-coral-600">{error}</p>}
+      {error && <InlineError>{error}</InlineError>}
 
       <div className="grid gap-6 lg:grid-cols-[320px_1fr]">
         <aside className="card divide-y divide-line">
           {runs.isLoading && <p className="p-4 text-sm text-ink-500">加载中…</p>}
           {runs.data?.length === 0 && (
-            <p className="p-4 text-sm text-ink-500">还没有任务。</p>
+            <div className="p-4">
+              <EmptyState
+                title="还没有任务"
+                hint="在右侧输入目标，助理会创建并跟踪运行。"
+              />
+            </div>
           )}
           {runs.data?.map((item) => (
             <button
@@ -424,6 +448,36 @@ export default function Assistant() {
                       重新运行
                     </button>
                   )}
+                  {me &&
+                    canDeleteRun(run, me) &&
+                    (confirmDeleteId === run.id ? (
+                      <span className="flex flex-wrap items-center gap-2 rounded border border-coral-100 px-3 py-1.5 text-xs text-coral-600">
+                        运行记录与步骤删除后无法恢复
+                        <button
+                          type="button"
+                          className="rounded bg-coral-600 px-2 py-1 text-xs font-medium text-white hover:bg-coral-700 disabled:opacity-50"
+                          disabled={deleteRun.isPending}
+                          onClick={() => deleteRun.mutate(run.id)}
+                        >
+                          {deleteRun.isPending ? "删除中…" : "确认删除"}
+                        </button>
+                        <button
+                          type="button"
+                          className="rounded px-2 py-1 text-xs text-ink-500 hover:text-ink-900"
+                          onClick={() => setConfirmDeleteId(null)}
+                        >
+                          取消
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="rounded border border-coral-100 px-3 py-1.5 text-xs text-coral-600 hover:border-coral-600"
+                        onClick={() => setConfirmDeleteId(run.id)}
+                      >
+                        删除任务
+                      </button>
+                    ))}
                 </div>
               </div>
 

@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from arq.connections import ArqRedis
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Header, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/agent", tags=["agent"])
 
 ACTIVE_STATUSES = ("queued", "running", "waiting_approval")
+TERMINAL_STATUSES = ("succeeded", "failed", "cancelled")
 # Per-user create cap: a run parked on a human does not consume worker capacity,
 # so only queued/running count.
 LIMITED_STATUSES = ("queued", "running")
@@ -1177,6 +1178,34 @@ async def cancel_run(
         resource_id=str(run.id),
     )
     return _run_out(run)
+
+
+@router.delete("/runs/{run_id}", status_code=204)
+async def delete_run(
+    run_id: str,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> Response:
+    run = await _owned_run(session, run_id, user)
+    if user.id != run.user_id and user.role not in {"admin", "owner"}:
+        raise AppError("forbidden", "只能删除自己发起的运行", 403)
+    if run.status not in TERMINAL_STATUSES:
+        raise AppError("agent_run_active", "运行尚未结束，无法删除", 409)
+    detail = {"goal": run.goal[:200], "status": run.status, "mode": run.mode}
+    # DB-level ON DELETE CASCADE removes steps, approvals, team entries and
+    # child runs, so one delete covers the whole run tree.
+    await session.delete(run)
+    await session.commit()
+    await record_best_effort(
+        session,
+        tenant_id=user.tenant_id,
+        action="agent.run.delete",
+        actor=user,
+        resource_type="agent_run",
+        resource_id=str(run.id),
+        detail=detail,
+    )
+    return Response(status_code=204)
 
 
 @router.post("/runs/{run_id}/retry", response_model=RunOut, status_code=202)

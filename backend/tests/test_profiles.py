@@ -5,11 +5,12 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from app.models.audit import AuditLog
 from app.models.base import DEFAULT_TENANT_ID
 from app.models.profile import Profile, ProfileMemory
 
 OTHER_TENANT_ID = "11111111-1111-1111-1111-111111111111"
-PROFILE_ARRAY_FIELDS = ["taboos", "goals", "platform_focus"]
+PROFILE_ARRAY_FIELDS = ["taboos", "goals", "platform_focus", "content_pillars"]
 PROFILE_TEXT_FIELDS = ["positioning", "audience", "tone"]
 
 
@@ -76,6 +77,52 @@ async def test_profile_crud_flow(client):
     gone = await client.get(f"/api/profiles/{profile_id}")
     assert gone.status_code == 404
     assert gone.json()["code"] == "not_found"
+
+
+async def test_delete_profile_cascades_memories_unbinds_projects_and_audits(
+    client, db_session
+):
+    profile_id = await _create_profile(client)
+    memory = await client.post(
+        f"/api/profiles/{profile_id}/memories",
+        json={"content": "读者更喜欢带数据的案例", "kind": "insight", "weight": 2},
+    )
+    assert memory.status_code == 201
+
+    project = await client.post(
+        "/api/projects", json={"title": "画像删除验收", "profile_id": profile_id}
+    )
+    assert project.status_code == 201
+    project_id = project.json()["id"]
+    assert project.json()["profile_id"] == profile_id
+
+    deleted = await client.delete(f"/api/profiles/{profile_id}")
+    assert deleted.status_code == 204
+
+    gone = await client.get(f"/api/profiles/{profile_id}")
+    assert gone.status_code == 404
+
+    memories = (
+        await db_session.execute(
+            select(ProfileMemory).where(
+                ProfileMemory.profile_id == uuid.UUID(profile_id)
+            )
+        )
+    ).scalars().all()
+    assert memories == []
+
+    kept = await client.get(f"/api/projects/{project_id}")
+    assert kept.status_code == 200
+    assert kept.json()["profile_id"] is None
+
+    logs = (
+        await db_session.execute(
+            select(AuditLog).where(AuditLog.action == "profile.delete")
+        )
+    ).scalars().all()
+    assert len(logs) == 1
+    assert logs[0].tenant_id == DEFAULT_TENANT_ID
+    assert logs[0].detail == {"name": "主账号"}
 
 
 @pytest.mark.parametrize("name", ["", "   "])
@@ -205,6 +252,14 @@ async def test_profile_array_item_max_length(client, field):
     )
     assert resp.status_code == 422
     assert resp.json()["code"] == "validation_error"
+
+
+@pytest.mark.parametrize("field", PROFILE_ARRAY_FIELDS)
+async def test_profile_array_boundaries_are_accepted(client, field):
+    items = ["条" * 100] * 20
+    resp = await client.post("/api/profiles", json=_payload(**{field: items}))
+    assert resp.status_code == 201, resp.text
+    assert resp.json()[field] == items
 
 
 @pytest.mark.parametrize(
@@ -637,3 +692,39 @@ async def test_memory_response_accepts_out_of_band_values(client, db_session):
     assert item["content"] == content
     assert item["weight"] == 150.0
 
+
+async def test_profile_content_pillars_roundtrip(client):
+    created = await client.post(
+        "/api/profiles",
+        json={"name": "栏目画像", "content_pillars": ["工具评测", "行业观察"]},
+    )
+    assert created.status_code == 201, created.text
+    assert created.json()["content_pillars"] == ["工具评测", "行业观察"]
+
+    listed = await client.get("/api/profiles")
+    assert listed.json()["items"][0]["content_pillars"] == ["工具评测", "行业观察"]
+
+
+async def test_profile_content_pillars_default_and_patch(client):
+    created = await client.post("/api/profiles", json={"name": "默认栏目"})
+    assert created.status_code == 201, created.text
+    assert created.json()["content_pillars"] == []
+    profile_id = created.json()["id"]
+
+    patched = await client.patch(
+        f"/api/profiles/{profile_id}", json={"content_pillars": ["案例复盘"]}
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["content_pillars"] == ["案例复盘"]
+
+    fetched = await client.get(f"/api/profiles/{profile_id}")
+    assert fetched.json()["content_pillars"] == ["案例复盘"]
+
+
+def test_profile_block_contains_pillars():
+    from app.models.profile import Profile
+    from app.services.profiles import build_profile_block
+
+    profile = Profile(name="P", account_name="账号", positioning="定位", content_pillars=["工具评测"])
+    block = build_profile_block(profile, [], rank=False)
+    assert "栏目：工具评测" in block

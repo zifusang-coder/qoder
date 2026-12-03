@@ -1,14 +1,16 @@
 import asyncio
 import logging
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.errors import AppError
 from app.models.project import Content, ContentVersion
 from app.models.publish import PlatformAccount, PublishEvent, PublishJob
+from app.models.settings import SystemSetting
+from app.publish.adapters import BROWSER_ADAPTER_PLATFORMS
 from app.publish.base import (
     PublishConfigError,
     PublishContent,
@@ -19,6 +21,7 @@ from app.publish.base import (
 from app.publish.credentials import merge_credential_patch
 from app.publish.export import MANUAL_EXPORT_PLATFORMS, ExportAdapter
 from app.publish.state import InvalidTransition, next_status
+from app.services.bot_client import bot_confirm
 from app.storage import StorageBackend
 
 logger = logging.getLogger(__name__)
@@ -31,18 +34,90 @@ MUTABLE_JOB_FIELDS = {
     "external_url",
     "published_at",
     "export_path",
+    "bot_state",
+    "bot_screenshot",
 }
 FIELD_LIMITS = {
     "error": 1000,
     "external_id": 200,
     "external_url": 1000,
     "export_path": 1000,
+    "bot_state": 32,
+    "bot_screenshot": 1000,
 }
 MAX_PUBLISH_ATTEMPTS = 5
 EXPORTABLE_STATUSES = {"draft", "awaiting_review", "approved"}
 EXPORT_FAILED_MESSAGE = "导出失败，请稍后重试"
 EXPORT_IN_FLIGHT_MESSAGE = "导出请求已提交，等待完成"
 EXPORT_LEASE_SECONDS = 60
+BROWSER_DAILY_WINDOW = timedelta(hours=24)
+RATE_LIMITED_MESSAGE = "今日发布已达每日上限 {limit} 条，请明天再试"
+DEFAULT_DAILY_LIMIT = 5
+PUBLISH_DAILY_LIMIT_KEY = "publish_daily_limit"
+
+# bot 30 分钟未确认会自动取消任务；此后人工确认收到 404/409 表示
+# bot 侧任务已不存在或已终态，后端必须收敛为取消而不是永远卡在 awaiting_confirm
+BOT_TERMINAL_CONFIRM_CODES = frozenset({"task_not_found", "invalid_task_state"})
+
+
+async def get_publish_daily_limit(session: AsyncSession, tenant_id: str) -> int:
+    """每日发布上限读取：租户级 SystemSetting，缺省/非法/非正值回落 5。"""
+    setting = (
+        await session.execute(
+            select(SystemSetting).where(
+                SystemSetting.tenant_id == tenant_id,
+                SystemSetting.key == PUBLISH_DAILY_LIMIT_KEY,
+            )
+        )
+    ).scalar_one_or_none()
+    if setting is None:
+        return DEFAULT_DAILY_LIMIT
+    try:
+        limit = int(str(setting.value).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_DAILY_LIMIT
+    return limit if limit >= 1 else DEFAULT_DAILY_LIMIT
+
+
+async def set_publish_daily_limit(session: AsyncSession, tenant_id: str, value: int) -> None:
+    """每日发布上限写入：租户级 SystemSetting upsert，不提交事务由调用方收尾。"""
+    setting = (
+        await session.execute(
+            select(SystemSetting).where(
+                SystemSetting.tenant_id == tenant_id,
+                SystemSetting.key == PUBLISH_DAILY_LIMIT_KEY,
+            )
+        )
+    ).scalar_one_or_none()
+    if setting is None:
+        session.add(
+            SystemSetting(
+                tenant_id=tenant_id, key=PUBLISH_DAILY_LIMIT_KEY, value=str(value)
+            )
+        )
+    else:
+        setting.value = str(value)
+    await session.flush()
+
+
+async def _count_recent_browser_publishes(
+    session: AsyncSession, account: PlatformAccount
+) -> int:
+    # bot 草稿已进草稿箱也算一次配额；非 bot 通道（开放接口）不受此上限保护
+    cutoff = datetime.now(UTC) - BROWSER_DAILY_WINDOW
+    return (
+        await session.execute(
+            select(func.count())
+            .select_from(PublishJob)
+            .where(
+                PublishJob.tenant_id == account.tenant_id,
+                PublishJob.account_id == account.id,
+                PublishJob.status == "published",
+                PublishJob.published_at >= cutoff,
+                PublishJob.bot_state != "",
+            )
+        )
+    ).scalar_one()
 
 
 class JobNotFound(LookupError):
@@ -150,6 +225,10 @@ async def apply_action(
         raise ValueError(f"不允许修改的字段：{', '.join(sorted(unknown))}")
     _validate_fields(pending)
     job = await _locked_job(session, job_id, tenant_id)
+    # published 的 cancel 边仅服务于浏览器任务 bot 自动取消收敛（bot_state=awaiting_confirm）；
+    # 已真正发布的任务不允许账面取消
+    if action == "cancel" and job.status == "published" and job.bot_state != "awaiting_confirm":
+        raise InvalidTransition("已发布的任务不允许取消")
     if action == "publish":
         content = (
             await session.execute(
@@ -391,6 +470,30 @@ async def execute_job(
     if account.platform != job.platform:
         raise AppError("account_platform_mismatch", "账号平台与发布平台不一致", 409)
 
+    browser_platform = job.platform in BROWSER_ADAPTER_PLATFORMS
+    if browser_platform:
+        limit = await get_publish_daily_limit(session, tenant_id)
+        published_recently = await _count_recent_browser_publishes(session, account)
+        if published_recently >= limit:
+            try:
+                await apply_action(
+                    session,
+                    job.id,
+                    "fail",
+                    tenant_id=tenant_id,
+                    actor=actor,
+                    note=RATE_LIMITED_MESSAGE.format(limit=limit),
+                    fields={"error": RATE_LIMITED_MESSAGE.format(limit=limit)},
+                )
+            except InvalidTransition:
+                # 用户取消或另一执行者已推进状态，保留真实状态即可
+                await session.rollback()
+            raise AppError(
+                "publish_rate_limited",
+                RATE_LIMITED_MESSAGE.format(limit=limit),
+                429,
+            )
+
     # 先落库次数与进行中标记：进程崩溃后仍能看出请求已提交平台
     previous_attempts = job.attempts
     job = await apply_action(
@@ -420,6 +523,17 @@ async def execute_job(
             attempts=previous_attempts,
         )
         raise
+    except AppError as exc:
+        # bot 透传错误（bot_not_configured/invalid_media_path 等）必须保留自身 code
+        await _persist_failure(
+            session,
+            job.id,
+            exc.message,
+            tenant_id=tenant_id,
+            actor=actor,
+            attempts=previous_attempts + 1,
+        )
+        raise
     except Exception as exc:  # noqa: BLE001 - 任何适配器异常都必须归一化后才能返回
         # 未预期异常只暴露类名，避免把内部细节或密钥带进响应
         failure = (
@@ -438,18 +552,25 @@ async def execute_job(
         )
         raise failure from None
 
+    raw = result.raw if isinstance(result.raw, dict) else {}
+    succeed_fields = {
+        "external_id": result.external_id,
+        "external_url": result.url or "",
+        "published_at": datetime.now(UTC),
+        "error": "",
+    }
+    if browser_platform:
+        # 浏览器平台此时仅进平台草稿箱，前端靠 bot_state 区分待确认
+        succeed_fields["bot_state"] = str(raw.get("state") or "")
+        succeed_fields["bot_screenshot"] = str(raw.get("screenshot") or "")
+
     published = await apply_action(
         session,
         job.id,
         "succeed",
         tenant_id=tenant_id,
         actor=actor,
-        fields={
-            "external_id": result.external_id,
-            "external_url": result.url,
-            "published_at": datetime.now(UTC),
-            "error": "",
-        },
+        fields=succeed_fields,
     )
     if result.credential_patch:
         published_id = published.id
@@ -482,6 +603,81 @@ async def execute_job(
                 return published
             return reloaded
     return published
+
+
+async def confirm_job(
+    session: AsyncSession,
+    job_id: uuid.UUID,
+    *,
+    tenant_id: str,
+    actor: str,
+) -> PublishJob:
+    """人工确认浏览器平台草稿：行锁内复核状态后调 bot confirm 并回写字段。"""
+    # 先锁行再复核状态：并发双击时第二个请求阻塞到首个提交后读到
+    # confirmed 直接 409，不会重复触发 bot confirm（SQLite 忽略 FOR UPDATE，
+    # 真实部署 PostgreSQL 下生效）
+    job = await _locked_job(session, job_id, tenant_id)
+    if job.status != "published" or job.bot_state != "awaiting_confirm":
+        raise AppError("job_not_awaiting_confirm", "任务不在等待人工确认状态", 409)
+
+    try:
+        payload = await bot_confirm(job.external_id)
+    except AppError as exc:
+        if exc.code not in BOT_TERMINAL_CONFIRM_CODES:
+            # 无关 bot 失败（浏览器异常/网络不可达等）仍按原样透传，不吞掉
+            raise
+        # bot 已自动取消（或已终态）：任务收敛为取消，bot_state 同步终态；
+        # apply_action 未传入 bot_screenshot 等字段，既有值原样留存供人工核查
+        return await apply_action(
+            session,
+            job_id,
+            "cancel",
+            tenant_id=tenant_id,
+            actor=actor,
+            note=f"bot 任务已不存在或已终态（{exc.code}），发布任务收敛为取消",
+            fields={
+                "bot_state": "cancelled",
+                "error": "bot 任务已自动取消或已终态，发布任务已收敛为取消",
+            },
+        )
+    state = str(payload.get("state") or "")
+
+    if state == "failed":
+        # 提交失败仍保留截图供人工核查平台侧实际状态
+        return await apply_action(
+            session,
+            job_id,
+            "fail",
+            tenant_id=tenant_id,
+            actor=actor,
+            note="人工确认提交失败",
+            fields={
+                "bot_state": "failed",
+                "error": "人工确认提交失败，请到平台后台核实",
+            },
+        )
+
+    # 仅在 bot 返回非空字符串时回写，避免把已有外部链接/截图抹成空值
+    fields: dict = {"bot_state": "confirmed"}
+    for key, raw in (
+        ("external_id", payload.get("external_id")),
+        ("external_url", payload.get("url")),
+        ("bot_screenshot", payload.get("screenshot")),
+    ):
+        if isinstance(raw, str) and raw:
+            fields[key] = raw
+    try:
+        # 与 apply_action 同源的白名单长度校验，超长值在落库前被拒绝
+        _validate_fields(fields)
+    except ValueError as exc:
+        raise AppError(
+            "bot_payload_invalid", "publisher-bot 返回字段超出长度限制", 422
+        ) from exc
+    for key, value in fields.items():
+        setattr(job, key, value)
+    await session.commit()
+    await session.refresh(job)
+    return job
 
 
 def _as_utc(value: datetime | None) -> datetime | None:

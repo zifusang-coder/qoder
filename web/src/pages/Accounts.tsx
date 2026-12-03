@@ -1,7 +1,21 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 import { useAuth } from "../auth-context";
 import { api } from "../client";
+import {
+  type BotLoginStart,
+  type BotLoginStatus,
+  type BotSessionStatus,
+  botLoginRefetchInterval,
+  botLoginStateLabel,
+  isBotLoginTerminal,
+  isBrowserPlatform,
+  browserEnabledSessionLabel,
+  qrDataUrl,
+  sessionStatusLabel,
+} from "../botSessions";
+import { notificationAge } from "../notifications";
+import EmptyState, { InlineError } from "../components/EmptyState";
 import {
   CAPABILITY_LABELS,
   FALLBACK_PLATFORMS,
@@ -35,6 +49,12 @@ function statusLabel(status: string): string {
   if (status === "active") return "已授权";
   if (status === "revoked") return "已停用";
   return status;
+}
+
+function sessionDotClass(valid: unknown): string {
+  if (valid === true) return "bg-mint-600";
+  if (valid === false) return "bg-coral-500";
+  return "bg-ink-300";
 }
 
 function capabilityClass(capability: string): string {
@@ -82,7 +102,7 @@ function metaPayload(
 
 export default function Accounts() {
   const qc = useQueryClient();
-  const { isAdmin } = useAuth();
+  const { isAdmin, canWrite } = useAuth();
   const platformsQuery = usePlatforms();
   const specs = platformsQuery.data ?? FALLBACK_PLATFORMS;
   const [platform, setPlatform] = useState("wechat");
@@ -100,11 +120,49 @@ export default function Accounts() {
     {},
   );
   const [revokingId, setRevokingId] = useState("");
+  const [purgingId, setPurgingId] = useState("");
+  const [loginSession, setLoginSession] = useState<{
+    accountId: string;
+    sessionId: string;
+    qr: string;
+  } | null>(null);
+  const [sessionCheck, setSessionCheck] = useState<{
+    accountId: string;
+    valid: boolean;
+    checkedAt: string;
+  } | null>(null);
 
   const accounts = useQuery({
     queryKey: ["accounts"],
     queryFn: () => api<Account[]>("/accounts"),
   });
+
+  const botLoginStatus = useQuery({
+    queryKey: ["botLoginStatus", loginSession?.accountId, loginSession?.sessionId],
+    queryFn: () =>
+      api<BotLoginStatus>(
+        `/accounts/${loginSession?.accountId}/bot-login/${loginSession?.sessionId}`,
+      ),
+    enabled: loginSession !== null,
+    refetchInterval: (query) =>
+      botLoginRefetchInterval(query.state.error, query.state.data?.state),
+  });
+
+  useEffect(() => {
+    const state = botLoginStatus.data?.state;
+    if (!loginSession || !isBotLoginTerminal(state)) return;
+    qc.invalidateQueries({ queryKey: ["accounts"] });
+    setLoginSession(null);
+    setRowFeedback(
+      state === "confirmed"
+        ? { id: loginSession.accountId, kind: "ok", text: "扫码确认成功，会话已生效" }
+        : {
+            id: loginSession.accountId,
+            kind: "error",
+            text: "二维码已过期，请重新扫码登录",
+          },
+    );
+  }, [botLoginStatus.data, loginSession, qc]);
 
   const create = useMutation({
     mutationFn: (payload: {
@@ -202,6 +260,85 @@ export default function Accounts() {
       }),
   });
 
+  const purge = useMutation({
+    mutationFn: (account: Account) =>
+      api<void>(`/accounts/${account.id}/permanent`, { method: "DELETE" }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["accounts"] });
+      setPurgingId("");
+    },
+    onError: (err, account) =>
+      setRowFeedback({
+        id: account.id,
+        kind: "error",
+        text: errorText(err),
+      }),
+  });
+
+  const startBotLogin = useMutation({
+    mutationFn: (account: Account) =>
+      api<BotLoginStart>(`/accounts/${account.id}/bot-login`, {
+        method: "POST",
+      }),
+    onSuccess: (payload, account) => {
+      setRowFeedback(null);
+      setSessionCheck(null);
+      setLoginSession({
+        accountId: account.id,
+        sessionId: payload.session_id,
+        qr: qrDataUrl(payload.qr_png_base64),
+      });
+    },
+    onError: (err, account) =>
+      setRowFeedback({
+        id: account.id,
+        kind: "error",
+        text: errorText(err),
+      }),
+  });
+
+  const checkBotSession = useMutation({
+    mutationFn: (account: Account) =>
+      api<BotSessionStatus>(`/accounts/${account.id}/bot-session`),
+    onSuccess: (payload, account) => {
+      setSessionCheck({
+        accountId: account.id,
+        valid: payload.valid,
+        checkedAt: payload.checked_at,
+      });
+      setRowFeedback(null);
+      qc.invalidateQueries({ queryKey: ["accounts"] });
+    },
+    onError: (err, account) =>
+      setRowFeedback({
+        id: account.id,
+        kind: "error",
+        text: errorText(err),
+      }),
+  });
+
+  const updateBrowserEnabled = useMutation({
+    mutationFn: ({ account, enabled }: { account: Account; enabled: boolean }) =>
+      api<Account>(`/accounts/${account.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ meta: { browser_enabled: enabled } }),
+      }),
+    onSuccess: (_updated, { account, enabled }) => {
+      qc.invalidateQueries({ queryKey: ["accounts"] });
+      setRowFeedback({
+        id: account.id,
+        kind: "ok",
+        text: enabled ? "浏览器发布已开启" : "浏览器发布已关闭",
+      });
+    },
+    onError: (err, { account }) =>
+      setRowFeedback({
+        id: account.id,
+        kind: "error",
+        text: errorText(err),
+      }),
+  });
+
   function selectPlatform(next: string) {
     setPlatform(next);
     setCredentials({});
@@ -276,6 +413,7 @@ export default function Accounts() {
   function revokeAccount(account: Account) {
     setRowFeedback(null);
     setRevokingId("");
+    setPurgingId("");
     revoke.mutate(account);
   }
 
@@ -467,14 +605,13 @@ export default function Accounts() {
             <p className="text-sm text-ink-500">加载中…</p>
           )}
           {accounts.isError && (
-            <p className="text-sm text-coral-600">
-              {errorText(accounts.error)}
-            </p>
+            <InlineError>{errorText(accounts.error)}</InlineError>
           )}
           {accounts.isSuccess && groups.length === 0 && (
-            <p className="card p-6 text-sm text-ink-500">
-              还没有账号，先在左侧添加。
-            </p>
+            <EmptyState
+              title="还没有账号"
+              hint="在左侧选择平台并填写凭据，保存后即可用于自动发布。"
+            />
           )}
           {groups.map((group) => (
             <div key={group.spec.key} className="space-y-2">
@@ -528,6 +665,137 @@ export default function Accounts() {
                           : account.credential_masked}
                       </span>
                     </p>
+
+                    {active && isBrowserPlatform(account.platform, specs) && (
+                      <div className="mt-3 space-y-2 border-t border-line pt-3">
+                        <p className="flex flex-wrap items-center gap-2 text-xs text-ink-500">
+                          <span>浏览器会话：</span>
+                          <i
+                            className={`h-2 w-2 rounded-full ${sessionDotClass(account.meta?.browser_enabled)}`}
+                          />
+                          <span className="font-medium text-ink-700">
+                            {browserEnabledSessionLabel(account.meta)}
+                          </span>
+                          {typeof account.meta?.session_expires_at === "string" &&
+                            account.meta.session_expires_at && (
+                              <span>会话到期 {account.meta.session_expires_at}</span>
+                            )}
+                        </p>
+                        {canWrite && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              className="rounded border border-line px-3 py-1.5 text-sm text-ink-700 hover:border-ink-300 disabled:opacity-50"
+                              disabled={
+                                checkBotSession.isPending &&
+                                checkBotSession.variables?.id === account.id
+                              }
+                              onClick={() => {
+                                setRowFeedback(null);
+                                setSessionCheck(null);
+                                checkBotSession.mutate(account);
+                              }}
+                            >
+                              {checkBotSession.isPending &&
+                              checkBotSession.variables?.id === account.id
+                                ? "检查中…"
+                                : "检查会话"}
+                            </button>
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                className="rounded border border-line px-3 py-1.5 text-sm text-ink-700 hover:border-ink-300 disabled:opacity-50"
+                                disabled={
+                                  startBotLogin.isPending &&
+                                  startBotLogin.variables?.id === account.id
+                                }
+                                onClick={() => {
+                                  setLoginSession(null);
+                                  startBotLogin.mutate(account);
+                                }}
+                              >
+                                {startBotLogin.isPending &&
+                                startBotLogin.variables?.id === account.id
+                                  ? "获取二维码…"
+                                  : "扫码登录"}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                        {sessionCheck?.accountId === account.id && (
+                          <p className="text-xs text-ink-500">
+                            最近检查（{notificationAge(sessionCheck.checkedAt)}）：
+                            <span
+                              className={
+                                sessionCheck.valid
+                                  ? "font-medium text-mint-700"
+                                  : "font-medium text-coral-600"
+                              }
+                            >
+                              {sessionStatusLabel(sessionCheck.valid)}
+                            </span>
+                          </p>
+                        )}
+                        {isAdmin && (
+                          <label className="flex items-center gap-2 text-sm text-ink-700">
+                            <input
+                              type="checkbox"
+                              checked={account.meta?.browser_enabled === true}
+                              disabled={
+                                updateBrowserEnabled.isPending &&
+                                updateBrowserEnabled.variables?.account.id ===
+                                  account.id
+                              }
+                              onChange={(e) =>
+                                updateBrowserEnabled.mutate({
+                                  account,
+                                  enabled: e.target.checked,
+                                })
+                              }
+                            />
+                            浏览器发布
+                          </label>
+                        )}
+                        {loginSession?.accountId === account.id && (
+                          <div className="flex flex-wrap items-start gap-3 rounded-lg border border-line bg-brand-50/40 p-3">
+                            {loginSession.qr ? (
+                              <img
+                                src={loginSession.qr}
+                                alt="登录二维码"
+                                className="h-40 w-40 rounded-lg border border-line bg-white"
+                              />
+                            ) : (
+                              <p className="text-xs text-ink-500">二维码加载中…</p>
+                            )}
+                            <div className="space-y-1 text-xs text-ink-500">
+                              <p className="font-medium text-ink-700">
+                                {botLoginStatus.isError
+                                  ? "登录状态查询失败"
+                                  : botLoginStateLabel(
+                                      botLoginStatus.data?.state,
+                                    )}
+                              </p>
+                              {botLoginStatus.isError ? (
+                                <InlineError>
+                                  {errorText(botLoginStatus.error)}，请重新获取二维码。
+                                </InlineError>
+                              ) : (
+                                <p>
+                                  请使用平台 App 扫码，确认后自动启用浏览器发布。
+                                </p>
+                              )}
+                              <button
+                                type="button"
+                                className="rounded px-2 py-1 text-ink-500 hover:text-ink-900"
+                                onClick={() => setLoginSession(null)}
+                              >
+                                取消
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     {active && isAdmin && (
                       <div className="mt-3 flex flex-wrap gap-2">
@@ -590,6 +858,45 @@ export default function Accounts() {
                             }}
                           >
                             停用
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {!active && isAdmin && (
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        {purgingId === account.id ? (
+                          <span className="flex flex-wrap items-center gap-2 rounded border border-coral-100 px-3 py-1.5 text-sm text-coral-600">
+                            删除后无法恢复，发布历史保留
+                            <button
+                              type="button"
+                              className="rounded bg-coral-600 px-2 py-1 text-xs font-medium text-white hover:bg-coral-700 disabled:opacity-50"
+                              disabled={purge.isPending}
+                              onClick={() => {
+                                setRowFeedback(null);
+                                purge.mutate(account);
+                              }}
+                            >
+                              {purge.isPending ? "删除中…" : "确认删除"}
+                            </button>
+                            <button
+                              type="button"
+                              className="rounded px-2 py-1 text-xs text-ink-500 hover:text-ink-900"
+                              onClick={() => setPurgingId("")}
+                            >
+                              取消
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="rounded border border-coral-100 px-3 py-1.5 text-sm text-coral-600 hover:border-coral-600"
+                            onClick={() => {
+                              setPurgingId(account.id);
+                              setRowFeedback(null);
+                            }}
+                          >
+                            删除
                           </button>
                         )}
                       </div>

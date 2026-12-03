@@ -219,3 +219,34 @@ async def test_platform_admin_dependency():
         token_version=0,
     )
     assert await require_platform_admin(platform_admin) is platform_admin
+
+
+async def test_editor_cannot_purge_accounts(db_session):
+    async with _role_client(db_session, "editor") as client:
+        resp = await client.delete(f"/api/accounts/{uuid.uuid4()}/permanent")
+        assert resp.status_code == 403
+        assert resp.json()["code"] == "forbidden"
+
+
+async def test_editor_cannot_poll_bot_login_status(db_session, monkeypatch):
+    # poll 在 confirmed 时会写 bot_session 凭据，权限档位必须与
+    # 直接写凭据（PATCH /accounts/{id} admin）一致，不能停在 editor
+    account = PlatformAccount(
+        tenant_id=DEFAULT_TENANT_ID,
+        platform="xiaohongshu",
+        name="编辑不可轮询",
+        credential_enc="",
+        status="active",
+        meta={},
+    )
+    db_session.add(account)
+    await db_session.commit()
+
+    async def fake_status(platform, session_id):
+        return {"state": "pending", "account_id": str(account.id)}
+
+    monkeypatch.setattr("app.api.accounts.bot_login_status", fake_status)
+    async with _role_client(db_session, "editor") as client:
+        resp = await client.get(f"/api/accounts/{account.id}/bot-login/sess-1")
+    assert resp.status_code == 403
+    assert resp.json()["code"] == "forbidden"

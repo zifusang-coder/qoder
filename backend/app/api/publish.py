@@ -1,13 +1,15 @@
 import uuid
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
+from arq.connections import ArqRedis
 from fastapi import APIRouter, Depends, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.projects import MediaJobOut, _enqueue_media_job, _media_job_out
 from app.db import get_session
 from app.errors import AppError
 from app.models.profile import Profile
@@ -17,6 +19,7 @@ from app.models.user import User
 from app.permissions import admin_access, editor_access, has_role, viewer_access
 from app.publish.adapters import adapter_for
 from app.publish.base import Platform, PublishConfigError, PublishError
+from app.publish.credentials import load_credential
 from app.publish.export import MANUAL_EXPORT_PLATFORMS, ExportAdapter
 from app.publish.registry import (
     CAP_AUTO,
@@ -26,7 +29,9 @@ from app.publish.registry import (
     spec_for,
 )
 from app.publish.state import InvalidTransition
+from app.queue import get_queue
 from app.services.audit import record, record_best_effort
+from app.services.media import create_media_job
 from app.services.precheck import run_precheck
 from app.services.publish import (
     ContentChanged,
@@ -34,11 +39,13 @@ from app.services.publish import (
     JobNotReschedulable,
     apply_action,
     apply_precheck,
+    confirm_job,
     execute_job,
     export_job,
     reopen,
     reschedule,
 )
+from app.skills.registry import SkillRegistry, get_registry
 from app.storage import StorageBackend, get_storage
 
 router = APIRouter(prefix="/publish", tags=["publish"])
@@ -98,19 +105,40 @@ class ActionIn(BaseModel):
     note: Annotated[str, StringConstraints(max_length=500)] = ""
 
 
+class WechatDraftIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    theme_id: uuid.UUID | None = None
+
+
+class CoverIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    style: str = Field(default="杂志简约", max_length=60)
+    ratio: Literal["wechat_cover", "xhs_first", "video_cover"] = "wechat_cover"
+    subtitle: str | None = Field(default=None, max_length=80)
+
+
 class JobOut(BaseModel):
     id: str
     content_id: str
     content_version: int
     content_kind: str
+    project_id: str
+    content_title: str
+    content_excerpt: str
+    content_cover: str | None
     platform: str
     account_id: str | None
+    account_name: str | None
     status: str
     scheduled_at: datetime | None
     published_at: datetime | None
     external_id: str
     external_url: str
     export_path: str
+    bot_state: str
+    bot_screenshot: str
     attempts: int
     error: str
     checks: dict
@@ -131,25 +159,74 @@ class PrecheckOut(BaseModel):
     issues: list[dict]
 
 
-def _out(job: PublishJob, content_kind: str = "") -> JobOut:
+EXCERPT_CHARS = 200
+
+
+def _excerpt(body: str) -> str:
+    return " ".join(body.split())[:EXCERPT_CHARS]
+
+
+def _out(
+    job: PublishJob,
+    content_kind: str = "",
+    *,
+    project_id: str = "",
+    content_title: str = "",
+    content_excerpt: str = "",
+    content_cover: str | None = None,
+    account_name: str | None = None,
+) -> JobOut:
     return JobOut(
         id=str(job.id),
         content_id=str(job.content_id),
         content_version=job.content_version,
         content_kind=content_kind,
+        project_id=project_id,
+        content_title=content_title,
+        content_excerpt=content_excerpt,
+        content_cover=content_cover,
         platform=job.platform,
         account_id=str(job.account_id) if job.account_id else None,
+        account_name=account_name,
         status=job.status,
         scheduled_at=_utc(job.scheduled_at),
         published_at=_utc(job.published_at),
         external_id=job.external_id,
         external_url=job.external_url,
         export_path=job.export_path,
+        bot_state=job.bot_state,
+        bot_screenshot=job.bot_screenshot,
         attempts=job.attempts,
         error=job.error,
         checks=job.checks or {},
         created_at=_utc(job.created_at),
         updated_at=_utc(job.updated_at),
+    )
+
+
+def _list_out(
+    job: PublishJob,
+    content: Content,
+    version: ContentVersion | None,
+    account: PlatformAccount | None,
+) -> JobOut:
+    meta = version.meta if version is not None and isinstance(version.meta, dict) else {}
+    cover = next(
+        (
+            meta[key]
+            for key in ("cover", "preview")
+            if isinstance(meta.get(key), str) and meta[key]
+        ),
+        None,
+    )
+    return _out(
+        job,
+        content.kind,
+        project_id=str(content.project_id),
+        content_title=version.title if version is not None else content.title,
+        content_excerpt=_excerpt(version.body) if version is not None else "",
+        content_cover=cover,
+        account_name=account.name if account is not None else None,
     )
 
 
@@ -272,11 +349,22 @@ async def list_jobs(
         await session.execute(select(func.count()).select_from(base.subquery()))
     ).scalar_one()
     stmt = (
-        select(PublishJob, Content.kind)
+        select(PublishJob, Content, ContentVersion, PlatformAccount)
         .join(
             Content,
             (Content.id == PublishJob.content_id)
             & (Content.tenant_id == PublishJob.tenant_id),
+        )
+        .outerjoin(
+            ContentVersion,
+            (ContentVersion.content_id == PublishJob.content_id)
+            & (ContentVersion.version == PublishJob.content_version)
+            & (ContentVersion.tenant_id == PublishJob.tenant_id),
+        )
+        .outerjoin(
+            PlatformAccount,
+            (PlatformAccount.id == PublishJob.account_id)
+            & (PlatformAccount.tenant_id == PublishJob.tenant_id),
         )
         .where(PublishJob.tenant_id == user.tenant_id)
     )
@@ -289,7 +377,7 @@ async def list_jobs(
     )
     rows = (await session.execute(stmt)).all()
     return JobList(
-        items=[_out(job, kind) for job, kind in rows],
+        items=[_list_out(*row) for row in rows],
         total=total,
     )
 
@@ -582,6 +670,36 @@ async def execute_publish(
     return _out(job, content.kind)
 
 
+@router.post("/jobs/{job_id}/confirm", response_model=JobOut)
+async def confirm_publish(
+    job_id: str,
+    request: Request,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> JobOut:
+    """人工确认浏览器平台草稿：调 bot confirm 并回写外部链接与状态。"""
+    try:
+        job = await confirm_job(
+            session,
+            _job_id(job_id),
+            tenant_id=user.tenant_id,
+            actor=user.email,
+        )
+    except JobNotFound as exc:
+        raise AppError("not_found", "发布任务不存在", 404) from exc
+    await record_best_effort(
+        session,
+        tenant_id=user.tenant_id,
+        action="publish.bot_confirm",
+        actor=user,
+        resource_type="publish_job",
+        resource_id=str(job.id),
+        detail={"state": job.bot_state},
+        request=request,
+    )
+    return await _job_out(session, job)
+
+
 @router.post("/jobs/{job_id}/export", response_model=JobOut)
 async def export_publish(
     job_id: str,
@@ -698,3 +816,187 @@ async def act_on_job(
         request=request,
     )
     return await _job_out(session, job)
+
+
+@router.post("/jobs/{job_id}/wechat-draft", response_model=JobOut)
+async def create_wechat_draft(
+    job_id: str,
+    payload: WechatDraftIn,
+    request: Request,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+    storage: StorageBackend = Depends(get_storage),  # noqa: B008
+) -> JobOut:
+    import httpx
+
+    from app.models.wechat import WechatTheme
+    from app.publish.wechat import WeChatMPAdapter
+    from app.services.wechat_media import replace_body_images, upload_image
+    from app.services.wechat_metrics import stable_access_token
+    from app.services.wechat_render import render_wechat_html
+
+    job = await _owned_job(session, job_id, user)
+    if job.platform != "wechat":
+        raise AppError("platform_mismatch", "仅公众号任务支持一键草稿", 409)
+    version = (
+        await session.execute(
+            select(ContentVersion).where(
+                ContentVersion.content_id == job.content_id,
+                ContentVersion.version == job.content_version,
+                ContentVersion.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if version is None or not version.body.strip():
+        raise AppError("empty_content", "发布版本不存在或正文为空", 409)
+    content = (
+        await session.execute(
+            select(Content).where(
+                Content.id == job.content_id, Content.tenant_id == user.tenant_id
+            )
+        )
+    ).scalar_one_or_none()
+    if content is None:
+        raise AppError("not_found", "内容不存在", 404)
+
+    tokens: dict = {}
+    if payload.theme_id is not None:
+        theme = (
+            await session.execute(
+                select(WechatTheme).where(
+                    WechatTheme.id == payload.theme_id,
+                    WechatTheme.tenant_id == user.tenant_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if theme is None:
+            raise AppError("not_found", "主题不存在", 404)
+        tokens = theme.tokens if isinstance(theme.tokens, dict) else {}
+
+    if job.account_id is None:
+        raise AppError("account_missing", "请先选择并授权发布账号", 409)
+    account = (
+        await session.execute(
+            select(PlatformAccount).where(
+                PlatformAccount.id == job.account_id,
+                PlatformAccount.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if account is None or account.status != "active":
+        raise AppError("account_inactive", "账号已停用", 409)
+
+    html = render_wechat_html(version.body, tokens)
+    cover_path = version.meta.get("cover") if isinstance(version.meta, dict) else None
+
+    adapter = WeChatMPAdapter()
+    try:
+        creds = load_credential(account, ("app_id", "app_secret"), label="公众号")
+        async with httpx.AsyncClient() as client:
+            token = await stable_access_token(client, creds)
+            html, _failed = await replace_body_images(
+                client, token, storage, str(content.project_id), html
+            )
+            if isinstance(cover_path, str) and cover_path:
+                data = storage.read_bytes(str(content.project_id), cover_path)
+                uploaded = await upload_image(
+                    client, token, filename="cover.png", data=data
+                )
+                thumb_media_id = uploaded["media_id"]
+            else:
+                meta = account.meta if isinstance(account.meta, dict) else {}
+                thumb = meta.get("thumb_media_id")
+                if not isinstance(thumb, str) or not thumb.strip():
+                    raise PublishConfigError(
+                        "公众号草稿需要封面图，请上传封面或配置 thumb_media_id"
+                    )
+                thumb_media_id = thumb.strip()
+        media_id = await adapter.create_draft(
+            creds=creds,
+            title=version.title,
+            html_body=html,
+            thumb_media_id=thumb_media_id,
+            account=account,
+        )
+    except PublishConfigError as exc:
+        raise AppError("account_misconfigured", str(exc), 409) from exc
+    except PublishError as exc:
+        raise AppError("publish_failed", str(exc), 502) from exc
+
+    job.external_id = media_id
+    await session.commit()
+    await record_best_effort(
+        session,
+        tenant_id=user.tenant_id,
+        action="publish.wechat.draft",
+        actor=user,
+        resource_type="publish_job",
+        resource_id=str(job.id),
+        detail={"theme": str(payload.theme_id) if payload.theme_id else "builtin"},
+        request=request,
+    )
+    await session.refresh(job)
+    return _out(job, content.kind)
+
+
+@router.post("/jobs/{job_id}/cover", response_model=MediaJobOut, status_code=202)
+async def create_job_cover(
+    job_id: str,
+    payload: CoverIn,
+    request: Request,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+    registry: SkillRegistry = Depends(get_registry),  # noqa: B008
+    queue: ArqRedis | None = Depends(get_queue),  # noqa: B008
+) -> MediaJobOut:
+    """为发布任务关联内容生成 AI 封面，成功后回链到内容当前版本。"""
+    job = await _owned_job(session, job_id, user)
+    if job.content_id is None:
+        raise AppError("content_missing", "发布任务未关联内容", 400)
+    content = (
+        await session.execute(
+            select(Content).where(
+                Content.id == job.content_id, Content.tenant_id == user.tenant_id
+            )
+        )
+    ).scalar_one_or_none()
+    if content is None:
+        raise AppError("not_found", "内容不存在", 404)
+    project = (
+        await session.execute(
+            select(Project).where(
+                Project.id == content.project_id, Project.tenant_id == user.tenant_id
+            )
+        )
+    ).scalar_one_or_none()
+    if project is None:
+        raise AppError("not_found", "项目不存在", 404)
+
+    media_job = await create_media_job(
+        session=session,
+        registry=registry,
+        tenant_id=user.tenant_id,
+        project=project,
+        skill_id="cover-image",
+        payload={
+            # Content 标题上限 300，cover-image manifest 的 title maxLength 为 60
+            "title": (content.title or "")[:60],
+            "subtitle": payload.subtitle,
+            "style": payload.style,
+            "ratio": payload.ratio,
+            "link_content_id": str(job.content_id),
+        },
+        created_by=user.id,
+    )
+    await _enqueue_media_job(queue, session, media_job)
+    await record_best_effort(
+        session,
+        tenant_id=user.tenant_id,
+        action="media.create",
+        actor=user,
+        resource_type="media_job",
+        resource_id=str(media_job.id),
+        detail={"job_id": str(job.id), "content_id": str(job.content_id)},
+        request=request,
+    )
+    return _media_job_out(media_job)

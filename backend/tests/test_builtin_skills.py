@@ -3,8 +3,9 @@ from pathlib import Path
 from app.skills.registry import SkillRegistry
 
 ROOT = Path(__file__).resolve().parents[2] / "skills"
-EXPECTED_COUNT = 14  # 内置技能目录数量，新增技能时同步更新验收清单
+EXPECTED_COUNT = 16  # 内置技能目录数量，新增技能时同步更新验收清单
 EXPECTED = {
+    "xhs-cards",
     "topic-evaluator",
     "article-outline",
     "wechat-article",
@@ -13,6 +14,7 @@ EXPECTED = {
     "title-hook",
     "short-video",
     "tts-voiceover",
+    "cover-image",
 }
 
 

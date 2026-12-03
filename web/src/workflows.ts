@@ -268,6 +268,11 @@ export function canEditWorkflow(role: Role): boolean {
   return isAdmin(role);
 }
 
+/** DELETE /workflows/{id} 是软归档（admin_access），隐藏列表但保留运行历史。 */
+export function canDeleteWorkflow(role: Role): boolean {
+  return isAdmin(role);
+}
+
 export function canRunWorkflow(role: Role, hasPublished: boolean): boolean {
   return canWrite(role) && hasPublished;
 }
@@ -306,6 +311,14 @@ export function canResumeWorkflowRun(
   viewer: Pick<Me, "id" | "role">,
 ): boolean {
   return run.status === "failed" && run.resume_count < 10 && controlsRun(run, viewer);
+}
+
+export function canArchiveWorkflowRun(
+  run: Pick<WorkflowRun, "status" | "triggered_by">,
+  viewer: Pick<Me, "id" | "role">,
+): boolean {
+  if (!isRunTerminal(run.status)) return false;
+  return viewer.id === run.triggered_by || isAdmin(viewer.role);
 }
 
 export function isRunTerminal(status: string): boolean {

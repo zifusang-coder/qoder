@@ -227,6 +227,95 @@ CONTENT_TEAM_GRAPH = {
     ],
 }
 
+HOT_TOPIC_LAUNCH = {
+    "nodes": [
+        {
+            "id": "in",
+            "type": "input",
+            "position": {"x": 0, "y": 160},
+            "data": {
+                "name": "热点关键词",
+                "fields": [
+                    {
+                        "key": "keyword",
+                        "type": "string",
+                        "required": True,
+                        "maxLength": 100,
+                    }
+                ],
+            },
+        },
+        {
+            "id": "pick",
+            "type": "agent",
+            "position": {"x": 280, "y": 160},
+            "data": {
+                "name": "热点选题",
+                "goal": (
+                    "围绕关键词「{{inputs.keyword}}」查看最近热榜，挑 3 个适合本账号定位的"
+                    "选题角度，并用 topic.create 把最推荐的一个写入选题池。"
+                ),
+                "tools": ["trend.list", "topic.list", "topic.create", "profile.*"],
+                "budget": {"max_steps": 10, "max_tool_calls": 5},
+                "retry": 1,
+            },
+        },
+        {
+            "id": "confirm",
+            "type": "review",
+            "position": {"x": 560, "y": 160},
+            "data": {"name": "确认选题", "title": "确认选题角度"},
+        },
+        {
+            "id": "write",
+            "type": "agent",
+            "position": {"x": 840, "y": 160},
+            "data": {
+                "name": "成稿",
+                "goal": (
+                    "基于关键词「{{inputs.keyword}}」和已确认的选题"
+                    "「{{nodes.pick.output.result_text}}」写一篇可直接发布的完整稿件，"
+                    "包含标题与正文；只做内容，不创建发布任务。"
+                ),
+                "tools": ["profile.*", "content.list"],
+                "budget": {"max_steps": 12, "max_tool_calls": 4},
+                "retry": 1,
+            },
+        },
+        {
+            "id": "review",
+            "type": "review",
+            "position": {"x": 1120, "y": 160},
+            "data": {"name": "审稿", "title": "审核稿件"},
+        },
+        {
+            "id": "draft",
+            "type": "tool",
+            "position": {"x": 1400, "y": 160},
+            "data": {
+                "name": "建立项目草稿",
+                "tool": "project.create",
+                "args": {"title": "{{inputs.keyword}}"},
+                "retry": 0,
+            },
+        },
+        {
+            "id": "out",
+            "type": "output",
+            "position": {"x": 1680, "y": 160},
+            "data": {},
+        },
+    ],
+    "edges": [
+        {"source": "in", "target": "pick"},
+        {"source": "pick", "target": "confirm"},
+        {"source": "confirm", "target": "write"},
+        {"source": "write", "target": "review"},
+        {"source": "review", "target": "draft"},
+        {"source": "draft", "target": "out"},
+    ],
+}
+
 TEMPLATES: tuple[Template, ...] = (
     Template(
         key="weekly_topic",
@@ -291,6 +380,15 @@ TEMPLATES: tuple[Template, ...] = (
             {"key": "topic", "label": "主题", "type": "string", "required": True}
         ],
         graph=CONTENT_TEAM_GRAPH,
+    ),
+    Template(
+        key="hot_topic_launch",
+        name="热点选题成稿",
+        description="从热点关键词出发，人工确认选题后成稿、审稿并建立项目草稿。",
+        parameters=[
+            {"key": "keyword", "label": "热点关键词", "type": "string", "required": True}
+        ],
+        graph=HOT_TOPIC_LAUNCH,
     ),
 )
 

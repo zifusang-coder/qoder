@@ -19,7 +19,9 @@ TRANSITIONS: dict[str, dict[str, str]] = {
     # 导出失败只能重试导出，绝不能绕过人工审核到达 approved
     "export_failed": {"retry": "exporting", "cancel": "cancelled"},
     "publishing": {"succeed": "published", "fail": "publish_failed"},
-    "published": {},
+    # 浏览器草稿箱内容确认提交失败时需要回退到 publish_failed（bot confirm failed）
+    # bot 侧任务已自动取消/终态时，人工确认收到 404/409 需要收敛为取消
+    "published": {"fail": "publish_failed", "cancel": "cancelled"},
     "publish_failed": {"retry": "approved", "cancel": "cancelled"},
     "cancelled": {"reopen": "draft"},
 }

@@ -1,15 +1,24 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../auth-context";
 import { api } from "../client";
+import EmptyState, { InlineError } from "../components/EmptyState";
+import PlatformPreview from "../components/PlatformPreview";
+import { coverButtonDisabled, isMediaJobActive } from "../media";
 import {
   FALLBACK_PLATFORMS,
   capabilityFor,
   specFor,
   usePlatforms,
 } from "../platforms";
+import {
+  needsBodyFetch,
+  previewBodyText,
+  type PreviewBody,
+} from "../publishPreview";
 import { formatTime, toDatetimeLocal, toScheduledAt } from "../schedule";
+import { slotSuggestions } from "../slots";
 import {
   actionFor,
   canCancel,
@@ -20,11 +29,15 @@ import {
   jobStatusLabel,
   platformLabel,
   type Account,
+  type ImagegenStatus,
   type Job,
   type JobActionKind,
   type JobList,
+  type MediaJob,
   type PrecheckResult,
+  type VersionList,
 } from "../types";
+import { BUILTIN_THEMES } from "../wechatThemes";
 
 type JobAction = { job: Job; action: JobActionKind; note?: string };
 
@@ -35,6 +48,17 @@ type ActionResult = {
 };
 
 type Feedback = { jobId: string; kind: "ok" | "warn" | "error"; text: string };
+
+interface CustomWechatTheme {
+  id: string;
+  name: string;
+  tokens: Record<string, string>;
+}
+
+// 一键草稿的主题选择值：builtin:* 走默认主题（theme_id=null），custom:* 传主题 ID。
+function draftThemeId(themeKey: string): string | null {
+  return themeKey.startsWith("custom:") ? themeKey.slice("custom:".length) : null;
+}
 
 function successText(result: ActionResult): string {
   switch (result.action) {
@@ -67,6 +91,30 @@ function issueLevelLabel(level: string): string {
   return level;
 }
 
+function slotChipClass(recommended: boolean, selected: boolean): string {
+  if (selected) return "border-brand-600 bg-brand-100 text-brand-700 font-medium";
+  if (recommended) return "border-brand-200 bg-brand-50 text-brand-700";
+  return "border-line bg-white text-ink-700 hover:border-brand-200";
+}
+
+// 生成封面按钮的媒体任务状态文案（终态 failed 附带错误码与信息）。
+function coverJobStatusText(job: MediaJob): string {
+  switch (job.status) {
+    case "queued":
+      return "封面排队中";
+    case "running":
+      return "封面生成中…";
+    case "succeeded":
+      return "封面已生成并挂到内容";
+    default: {
+      const reason = [job.error_code, job.error_message]
+        .filter(Boolean)
+        .join("：");
+      return `封面生成失败${reason ? `：${reason}` : ""}`;
+    }
+  }
+}
+
 export default function Publish() {
   const qc = useQueryClient();
   const { canWrite, isAdmin } = useAuth();
@@ -74,7 +122,16 @@ export default function Publish() {
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [scheduleOpen, setScheduleOpen] = useState("");
   const [scheduleDraft, setScheduleDraft] = useState("");
+  const [previewOpen, setPreviewOpen] = useState("");
+  const [previewBodies, setPreviewBodies] = useState<
+    Record<string, PreviewBody>
+  >({});
   const [cancelingId, setCancelingId] = useState("");
+  const [confirmDeleteJob, setConfirmDeleteJob] = useState("");
+  const [draftThemes, setDraftThemes] = useState<Record<string, string>>({});
+  // 发布任务 id → 生成封面返回的媒体任务（含轮询后的最新状态）。
+  const [coverJobs, setCoverJobs] = useState<Record<string, MediaJob>>({});
+  const quickSlots = slotSuggestions(new Date()).slice(0, 6);
 
   const jobs = useQuery({
     queryKey: ["jobs"],
@@ -89,6 +146,22 @@ export default function Publish() {
   const accountNames = new Map(
     (accounts.data ?? []).map((account) => [account.id, account.name]),
   );
+  // 仅在有公众号任务且可编辑时才拉租户主题列表，失败时回落为空（仅少几个选项）。
+  const wechatThemes = useQuery({
+    queryKey: ["wechat-themes"],
+    queryFn: () => api<CustomWechatTheme[]>("/wechat-themes"),
+    enabled:
+      canWrite &&
+      (jobs.data?.items ?? []).some((job) => job.platform === "wechat"),
+  });
+  // 图像模型配置状态：未配置时禁用「生成封面」。
+  const imagegen = useQuery({
+    queryKey: ["imagegen"],
+    queryFn: () => api<ImagegenStatus>("/settings/imagegen"),
+    enabled:
+      canWrite &&
+      (jobs.data?.items ?? []).some((job) => job.platform === "wechat"),
+  });
 
   const act = useMutation({
     mutationFn: async ({
@@ -181,6 +254,166 @@ export default function Publish() {
     },
   });
 
+  const deleteContent = useMutation({
+    // 删除文章会级联清掉它在此页的全部发布任务与事件。
+    mutationFn: ({ contentId }: { contentId: string; jobId: string }) =>
+      api<void>(`/contents/${contentId}`, { method: "DELETE" }),
+    onSuccess: (_data, variables) => {
+      setConfirmDeleteJob("");
+      setFeedback({
+        jobId: variables.jobId,
+        kind: "ok",
+        text: "已删除文章及其全部发布任务",
+      });
+      void qc.invalidateQueries({ queryKey: ["jobs"] });
+    },
+    onError: (err, variables) => {
+      setFeedback({
+        jobId: variables.jobId,
+        kind: "error",
+        text: errorText(err),
+      });
+    },
+  });
+
+  const createDraft = useMutation({
+    mutationFn: ({ job, themeId }: { job: Job; themeId: string | null }) =>
+      api<Job>(`/publish/jobs/${job.id}/wechat-draft`, {
+        method: "POST",
+        body: JSON.stringify({ theme_id: themeId }),
+      }),
+    onSuccess: (updated, variables) => {
+      qc.invalidateQueries({ queryKey: ["jobs"] });
+      setFeedback({
+        jobId: variables.job.id,
+        kind: "ok",
+        text: updated.external_id
+          ? `已生成公众号草稿，媒体 ID：${updated.external_id}`
+          : "已生成公众号草稿",
+      });
+    },
+    onError: (err, variables) => {
+      setFeedback({
+        jobId: variables.job.id,
+        kind: "error",
+        text: errorText(err),
+      });
+    },
+  });
+
+  const generateCover = useMutation({
+    mutationFn: (job: Job) =>
+      api<MediaJob>(`/publish/jobs/${job.id}/cover`, {
+        method: "POST",
+        body: JSON.stringify({ style: "杂志简约", ratio: "wechat_cover" }),
+      }),
+    onSuccess: (coverJob, job) => {
+      setCoverJobs((prev) => ({ ...prev, [job.id]: coverJob }));
+      setFeedback({
+        jobId: job.id,
+        kind: "ok",
+        text: "已提交封面生成任务",
+      });
+    },
+    onError: (err, job) => {
+      setFeedback({
+        jobId: job.id,
+        kind: "error",
+        text: errorText(err),
+      });
+    },
+  });
+
+  // 轮询未到终态的封面媒体任务，全部终态后停表。
+  const activeCoverJobs = Object.entries(coverJobs).filter(([, mediaJob]) =>
+    isMediaJobActive(mediaJob.status),
+  );
+  const coverPoll = useQuery({
+    queryKey: ["cover-jobs", activeCoverJobs.map(([, mediaJob]) => mediaJob.id)],
+    queryFn: () =>
+      Promise.all(
+        activeCoverJobs.map(([, mediaJob]) =>
+          api<MediaJob>(
+            `/projects/${mediaJob.project_id}/media/jobs/${mediaJob.id}`,
+          ),
+        ),
+      ),
+    enabled: activeCoverJobs.length > 0,
+    // 查询失败（如内容被删导致 404）时停表，避免每 2 秒无限重试。
+    refetchInterval: (query) => (query.state.error ? false : 2000),
+  });
+  useEffect(() => {
+    const updates = coverPoll.data;
+    if (!updates) return;
+    setCoverJobs((prev) => {
+      const next = { ...prev };
+      let changed = false;
+      for (const publishJobId of Object.keys(next)) {
+        const updated = updates.find(
+          (item) => item.id === next[publishJobId].id,
+        );
+        if (updated && updated.status !== next[publishJobId].status) {
+          next[publishJobId] = updated;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [coverPoll.data]);
+
+  const confirmBot = useMutation({
+    // 浏览器平台机器人停在 awaiting_confirm 时人工确认发布。
+    mutationFn: (job: Job) =>
+      api<Job>(`/publish/jobs/${job.id}/confirm`, { method: "POST" }),
+    onSuccess: (updated, job) => {
+      qc.invalidateQueries({ queryKey: ["jobs"] });
+      setFeedback({
+        jobId: job.id,
+        kind: "ok",
+        text: updated.external_url
+          ? "已确认发布，链接已回写"
+          : "已确认发布",
+      });
+    },
+    onError: (err, job) => {
+      setFeedback({
+        jobId: job.id,
+        kind: "error",
+        text: errorText(err),
+      });
+    },
+  });
+
+  async function togglePreview(job: Job) {
+    const opening = previewOpen !== job.id;
+    setPreviewOpen(opening ? job.id : "");
+    if (!opening || !needsBodyFetch(previewBodies[job.id], job.platform)) return;
+    await loadPreviewBody(job);
+  }
+
+  async function loadPreviewBody(job: Job) {
+    setPreviewBodies((prev) => ({
+      ...prev,
+      [job.id]: { status: "loading", body: "" },
+    }));
+    try {
+      const versions = await api<VersionList>(
+        `/contents/${job.content_id}/versions`,
+      );
+      const latest = [...versions.items].sort((a, b) => b.version - a.version)[0];
+      setPreviewBodies((prev) => ({
+        ...prev,
+        [job.id]: { status: "ok", body: latest?.body ?? "" },
+      }));
+    } catch {
+      // 失败不缓存空正文：保留错误态，展开重试时重新拉取。
+      setPreviewBodies((prev) => ({
+        ...prev,
+        [job.id]: { status: "error", body: "" },
+      }));
+    }
+  }
+
   function toggleSchedule(job: Job) {
     if (scheduleOpen === job.id) {
       setScheduleOpen("");
@@ -232,12 +465,18 @@ export default function Publish() {
 
       {jobs.isLoading && <p className="text-sm text-ink-500">加载中…</p>}
       {jobs.isError && (
-        <p className="text-sm text-coral-600">{errorText(jobs.error)}</p>
+        <InlineError>{errorText(jobs.error)}</InlineError>
       )}
       {jobs.isSuccess && jobs.data.items.length === 0 && (
-        <p className="card p-6 text-sm text-ink-500">
-          还没有发布任务，请先在项目详情中创建。
-        </p>
+        <EmptyState
+          title="还没有发布任务"
+          hint="在项目详情中创建内容并提交发布，任务会出现在这里。"
+          action={
+            <Link className="text-brand-700 hover:underline" to="/projects">
+              去项目
+            </Link>
+          }
+        />
       )}
 
       <div className="space-y-3">
@@ -258,11 +497,19 @@ export default function Publish() {
           const schedulePending =
             reschedule.isPending && reschedule.variables?.job.id === job.id;
           const note = feedback?.jobId === job.id ? feedback : null;
+          const coverJob = coverJobs[job.id] ?? null;
+          // 轮询查询失败时该任务的最新状态拿不到，停在错误提示而不是「生成中…」。
+          const coverPollFailed =
+            coverJob !== null &&
+            isMediaJobActive(coverJob.status) &&
+            coverPoll.isError;
           const missingAccount =
             capability === "auto_publish" && !job.account_id;
-          const accountLabel = job.account_id
-            ? (accountNames.get(job.account_id) ?? job.account_id)
-            : "";
+          const accountLabel = job.account_name
+            ? job.account_name
+            : job.account_id
+              ? (accountNames.get(job.account_id) ?? job.account_id)
+              : "";
           return (
             <article
               key={job.id}
@@ -360,6 +607,154 @@ export default function Publish() {
                       {scheduleOpen === job.id ? "收起定时" : "定时"}
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="rounded border border-line px-4 py-2 text-sm text-ink-700 hover:border-brand-300 hover:text-brand-700"
+                    aria-expanded={previewOpen === job.id}
+                    onClick={() => void togglePreview(job)}
+                  >
+                    {previewOpen === job.id ? "收起预览" : "预览"}
+                  </button>
+                  {job.platform === "wechat" && canWrite && (
+                    <span className="flex flex-wrap items-center gap-2">
+                      <label className="flex items-center gap-1 text-xs text-ink-500">
+                        草稿主题
+                        <select
+                          className="rounded-lg border border-line bg-white px-2 py-1 text-xs text-ink-700"
+                          aria-label="草稿主题"
+                          value={draftThemes[job.id] ?? "builtin:default"}
+                          onChange={(event) =>
+                            setDraftThemes((prev) => ({
+                              ...prev,
+                              [job.id]: event.target.value,
+                            }))
+                          }
+                        >
+                          {BUILTIN_THEMES.map((theme) => (
+                            <option
+                              key={`builtin:${theme.key}`}
+                              value={`builtin:${theme.key}`}
+                            >
+                              {theme.name}
+                            </option>
+                          ))}
+                          {(wechatThemes.data ?? []).map((theme) => (
+                            <option
+                              key={`custom:${theme.id}`}
+                              value={`custom:${theme.id}`}
+                            >
+                              {theme.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <button
+                        type="button"
+                        className="rounded border border-line px-4 py-2 text-sm text-ink-700 hover:border-brand-300 hover:text-brand-700 disabled:opacity-50"
+                        disabled={createDraft.isPending}
+                        onClick={() => {
+                          setFeedback(null);
+                          createDraft.mutate({
+                            job,
+                            themeId: draftThemeId(
+                              draftThemes[job.id] ?? "builtin:default",
+                            ),
+                          });
+                        }}
+                      >
+                        {createDraft.isPending &&
+                        createDraft.variables?.job.id === job.id
+                          ? "生成草稿中…"
+                          : "生成公众号草稿"}
+                      </button>
+                      <button
+                        type="button"
+                        className="rounded border border-line px-4 py-2 text-sm text-ink-700 hover:border-brand-300 hover:text-brand-700 disabled:opacity-50"
+                        disabled={coverButtonDisabled(
+                          Boolean(imagegen.data?.configured),
+                          generateCover.isPending,
+                        )}
+                        title={
+                          imagegen.data && !imagegen.data.configured
+                            ? "先在 设置 → 图像模型 配置 DashScope Key"
+                            : undefined
+                        }
+                        onClick={() => {
+                          setFeedback(null);
+                          generateCover.mutate(job);
+                        }}
+                      >
+                        {generateCover.isPending &&
+                        generateCover.variables?.id === job.id
+                          ? "生成封面中…"
+                          : "生成封面"}
+                      </button>
+                      {coverJob && (
+                        <span className="flex max-w-full flex-col gap-0.5 text-xs">
+                          <span
+                            className={
+                              coverPollFailed || coverJob.status === "failed"
+                                ? "text-coral-600"
+                                : coverJob.status === "succeeded"
+                                  ? "text-brand-600"
+                                  : "text-ink-500"
+                            }
+                          >
+                            {coverPollFailed
+                              ? "封面生成状态查询失败"
+                              : coverJobStatusText(coverJob)}
+                          </span>
+                          {coverJob.status === "succeeded" && (
+                            <span className="text-ink-500">
+                              封面已挂到该内容，生成草稿时将自动上传为封面素材
+                            </span>
+                          )}
+                          {coverJob.status === "failed" && (
+                            <span className="text-ink-500">
+                              可重新点击「生成封面」重试
+                            </span>
+                          )}
+                        </span>
+                      )}
+                    </span>
+                  )}
+                  {canWrite &&
+                    (confirmDeleteJob === job.id ? (
+                      <span className="flex flex-wrap items-center gap-2 rounded border border-coral-100 px-3 py-1.5 text-sm text-coral-600">
+                        删除文章「{job.content_title || "未命名"}」会一并删除它的全部发布任务与事件
+                        <button
+                          type="button"
+                          className="rounded bg-coral-600 px-2 py-1 text-xs font-medium text-white hover:bg-coral-700 disabled:opacity-50"
+                          disabled={deleteContent.isPending}
+                          onClick={() =>
+                            deleteContent.mutate({
+                              contentId: job.content_id,
+                              jobId: job.id,
+                            })
+                          }
+                        >
+                          {deleteContent.isPending ? "删除中…" : "确认删除"}
+                        </button>
+                        <button
+                          type="button"
+                          className="rounded px-2 py-1 text-xs text-ink-500 hover:text-ink-900"
+                          onClick={() => setConfirmDeleteJob("")}
+                        >
+                          取消
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="rounded border border-coral-100 px-4 py-2 text-sm text-coral-600 hover:border-coral-600"
+                        onClick={() => {
+                          setFeedback(null);
+                          setConfirmDeleteJob(job.id);
+                        }}
+                      >
+                        删除文章
+                      </button>
+                    ))}
                   {canAct && action ? (
                     <button
                       type="button"
@@ -394,6 +789,74 @@ export default function Publish() {
                 </div>
               </div>
 
+              {job.bot_state === "awaiting_confirm" && (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded border border-brand-200 bg-brand-50/40 p-3">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-ink-700">
+                      浏览器已生成草稿，等待人工确认发布
+                    </p>
+                    <p className="mt-1 text-xs text-ink-500">
+                      {job.bot_screenshot ? (
+                        <>
+                          已生成截图：
+                          <span className="break-all font-mono">
+                            {job.bot_screenshot}
+                          </span>
+                        </>
+                      ) : (
+                        "暂无截图"
+                      )}
+                    </p>
+                  </div>
+                  {canWrite && (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={confirmBot.isPending}
+                      onClick={() => {
+                        setFeedback(null);
+                        confirmBot.mutate(job);
+                      }}
+                    >
+                      {confirmBot.isPending &&
+                      confirmBot.variables?.id === job.id
+                        ? "确认中…"
+                        : "确认发布"}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {previewOpen === job.id && (
+                <div className="mt-4 max-w-md space-y-2">
+                  {previewBodies[job.id]?.status === "loading" && (
+                    <p className="text-sm text-ink-500">加载正文…</p>
+                  )}
+                  {previewBodies[job.id]?.status === "error" && (
+                    <div className="space-y-2">
+                      <InlineError>正文加载失败，请重试</InlineError>
+                      <button
+                        type="button"
+                        className="btn-secondary text-xs"
+                        onClick={() => void loadPreviewBody(job)}
+                      >
+                        重试
+                      </button>
+                    </div>
+                  )}
+                  <PlatformPreview
+                    platform={job.platform}
+                    contentKind={job.content_kind}
+                    title={job.content_title}
+                    excerpt={job.content_excerpt}
+                    cover={job.content_cover}
+                    projectId={job.project_id}
+                    accountName={job.account_name}
+                    body={previewBodyText(previewBodies[job.id])}
+                  />
+                </div>
+              )}
+
               {missingAccount && job.status === "approved" && (
                 <p className="mt-3 text-sm text-honey-600">
                   该任务创建时未关联账号，请取消后在项目详情重新创建并选择账号。
@@ -414,6 +877,31 @@ export default function Publish() {
 
               {scheduleOpen === job.id && isAdmin && (
                 <div className="mt-3 space-y-2 rounded border border-line bg-white p-3">
+                  {quickSlots.length > 0 && (
+                    <div className="space-y-1">
+                      <span className="text-sm text-ink-500">快捷时段</span>
+                      <div className="flex flex-wrap gap-2">
+                        {quickSlots.map((slot) => {
+                          const value = toDatetimeLocal(slot.scheduledAt);
+                          const selected = scheduleDraft === value;
+                          return (
+                            <button
+                              key={slot.scheduledAt}
+                              type="button"
+                              aria-pressed={selected}
+                              className={`rounded-full border px-3 py-1 text-xs transition-colors ${slotChipClass(slot.recommended, selected)}`}
+                              onClick={() => setScheduleDraft(value)}
+                            >
+                              {slot.label}
+                              {slot.recommended && (
+                                <span className="ml-1 opacity-70">推荐</span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                   <div className="flex flex-wrap items-end gap-2">
                     <label className="min-w-56 flex-1 space-y-1 text-sm text-ink-500">
                       <span>定时发布时间</span>

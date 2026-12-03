@@ -254,6 +254,8 @@ def test_export_failure_cannot_reach_approved():
         "approved",
         "export_failed",
         "publish_failed",
+        # bot 侧任务已自动取消/终态时，published 需要能收敛为 cancelled
+        "published",
     ],
 )
 def test_cancel_allowed(current):
@@ -277,7 +279,7 @@ def test_illegal_transitions(current, action):
         next_status(current, action)
 
 
-@pytest.mark.parametrize("current", ["exported", "published"])
+@pytest.mark.parametrize("current", ["exported"])
 @pytest.mark.parametrize(
     "action",
     [
@@ -298,6 +300,14 @@ def test_illegal_transitions(current, action):
 def test_terminal_states_reject_all_actions(current, action):
     with pytest.raises(InvalidTransition):
         next_status(current, action)
+
+
+def test_published_fail_allowed_only_for_bot_confirm_failure():
+    # published 仅在 bot 确认提交失败的人工回退路径上允许 fail（浏览器草稿箱语义）
+    assert next_status("published", "fail") == "publish_failed"
+    for action in ("submit", "approve", "reject", "publish", "export", "retry"):
+        with pytest.raises(InvalidTransition):
+            next_status("published", action)
 
 
 @pytest.mark.parametrize(
@@ -1090,6 +1100,51 @@ async def test_list_jobs_filters_tenant_and_status(client, db_session):
     assert [item["id"] for item in prechecking.json()["items"]] == [other["id"]]
 
 
+async def test_list_jobs_includes_content_preview(client):
+    content = await _create_content(
+        client,
+        title="预览标题",
+        body="第一段内容 " + "长" * 400,
+        platform="wechat",
+    )
+    job = (
+        await _create_job(client, content["id"], platform="wechat")
+    ).json()
+
+    listed = await client.get("/api/publish/jobs")
+    assert listed.status_code == 200
+    item = next(i for i in listed.json()["items"] if i["id"] == job["id"])
+    assert item["project_id"] == content["project_id"]
+    assert item["content_title"] == "预览标题"
+    assert item["content_excerpt"].startswith("第一段内容")
+    assert "\n" not in item["content_excerpt"]
+    assert len(item["content_excerpt"]) <= 200
+    assert item["content_cover"] is None
+    assert item["account_name"] == "自动测试账号"
+
+
+async def test_list_jobs_exposes_cover_from_version_meta(client, db_session):
+    content = await _create_content(
+        client, title="封面标题", body="正文", platform="wechat"
+    )
+    job = (
+        await _create_job(client, content["id"], platform="wechat")
+    ).json()
+    version = (
+        await db_session.execute(
+            select(ContentVersion).where(
+                ContentVersion.content_id == uuid.UUID(content["id"])
+            )
+        )
+    ).scalar_one()
+    version.meta = {"cover": "media/cover.png"}
+    await db_session.commit()
+
+    listed = await client.get("/api/publish/jobs")
+    item = next(i for i in listed.json()["items"] if i["id"] == job["id"])
+    assert item["content_cover"] == "media/cover.png"
+
+
 async def test_list_jobs_pagination(client, db_session):
     jobs = []
     for platform in ("wechat", "douyin", "zhihu"):
@@ -1210,3 +1265,29 @@ async def test_job_out_includes_content_kind(client):
 
     listed = await client.get("/api/publish/jobs")
     assert listed.json()["items"][0]["content_kind"] == "article"
+
+
+async def _drive_to_published(client, db_session, job_id):
+    await _advance_to_approved(client, db_session, job_id)
+    await _system_act(db_session, job_id, "publish")
+    await _system_act(db_session, job_id, "succeed")
+
+
+async def test_cancel_rejected_for_published_non_browser_job(client, db_session):
+    content = await _create_content(client)
+    job_id = (await _create_job(client, content["id"])).json()["id"]
+    await _drive_to_published(client, db_session, job_id)
+    with pytest.raises(InvalidTransition):
+        await apply_action(db_session, uuid.UUID(job_id), "cancel", tenant_id=DEFAULT_TENANT_ID)
+
+
+async def test_cancel_allowed_for_published_awaiting_confirm(client, db_session):
+    content = await _create_content(client)
+    job_id = (await _create_job(client, content["id"])).json()["id"]
+    await _drive_to_published(client, db_session, job_id)
+    job = await _stored_job(db_session, job_id)
+    job.bot_state = "awaiting_confirm"
+    db_session.add(job)
+    await db_session.commit()
+    cancelled = await apply_action(db_session, uuid.UUID(job_id), "cancel", tenant_id=DEFAULT_TENANT_ID)
+    assert cancelled.status == "cancelled"

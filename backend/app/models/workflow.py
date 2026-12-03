@@ -95,6 +95,11 @@ class WorkflowRun(TenantScoped):
             "workflow_id",
             "created_at",
         ),
+        Index(
+            "ix_workflow_runs_tenant_archived",
+            "tenant_id",
+            "archived_at",
+        ),
     )
 
     workflow_id: Mapped[uuid.UUID] = mapped_column(
@@ -135,6 +140,9 @@ class WorkflowRun(TenantScoped):
         DateTime(timezone=True), nullable=True
     )
     finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    archived_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
 

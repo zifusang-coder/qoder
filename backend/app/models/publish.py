@@ -77,6 +77,8 @@ class PublishJob(TenantScoped):
     error: Mapped[str] = mapped_column(Text, default="")
     checks: Mapped[dict] = mapped_column(JSONType, default=dict)
     export_path: Mapped[str] = mapped_column(String(1000), default="")
+    bot_state: Mapped[str] = mapped_column(String(32), default="")
+    bot_screenshot: Mapped[str] = mapped_column(String(1000), default="")
 
 
 class PublishEvent(TenantScoped):

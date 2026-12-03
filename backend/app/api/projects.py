@@ -29,7 +29,7 @@ from app.models.user import User
 from app.permissions import editor_access, viewer_access
 from app.publish.base import Platform
 from app.queue import get_queue
-from app.services.audit import record_best_effort
+from app.services.audit import record, record_best_effort
 from app.services.live import snapshot_stream
 from app.services.media import (
     create_media_job,
@@ -156,6 +156,10 @@ class MediaIn(BaseModel):
         str, StringConstraints(pattern=r"^[+-]\d{1,2}%$")
     ] = "+0%"
     instructions: str = Field(default="", max_length=1000)
+    subtitle: str | None = Field(default=None, max_length=80)
+    style: str = Field(default="杂志简约", max_length=60)
+    ratio: Literal["wechat_cover", "xhs_first", "video_cover"] = "wechat_cover"
+    link_content_id: uuid.UUID | None = None
 
 
 class MediaFileOut(BaseModel):
@@ -405,6 +409,29 @@ async def get_project(
     return _project_out(await _owned_project(session, project_id, user))
 
 
+@router.delete("/projects/{project_id}", status_code=204)
+async def delete_project(
+    project_id: str,
+    request: Request,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> Response:
+    project = await _owned_project(session, project_id, user)
+    await record(
+        session,
+        tenant_id=user.tenant_id,
+        action="project.delete",
+        actor=user,
+        resource_type="project",
+        resource_id=str(project.id),
+        detail={"title": project.title},
+        request=request,
+    )
+    await session.delete(project)
+    await session.commit()
+    return Response(status_code=204)
+
+
 @router.get("/projects/{project_id}/contents", response_model=list[ContentOut])
 async def list_contents(
     project_id: str,
@@ -501,6 +528,29 @@ async def create_version(
         raise AppError("version_conflict", "版本冲突，请重试", 409) from None
     await session.refresh(version)
     return _version_out(version)
+
+
+@router.delete("/contents/{content_id}", status_code=204)
+async def delete_content(
+    content_id: str,
+    request: Request,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> Response:
+    content = await _owned_content(session, content_id, user)
+    await record(
+        session,
+        tenant_id=user.tenant_id,
+        action="content.delete",
+        actor=user,
+        resource_type="content",
+        resource_id=str(content.id),
+        detail={"title": content.title, "platform": content.platform},
+        request=request,
+    )
+    await session.delete(content)
+    await session.commit()
+    return Response(status_code=204)
 
 
 @router.get("/projects/{project_id}/files")
@@ -613,7 +663,7 @@ async def list_project_media(
             .where(
                 Content.project_id == project.id,
                 Content.tenant_id == user.tenant_id,
-                Content.kind.in_(sorted({"video", "audio"})),
+                Content.kind.in_(sorted({"video", "audio", "image"})),
             )
             .order_by(Content.created_at.desc())
         )
@@ -671,13 +721,18 @@ async def create_project_media(
     queue: ArqRedis | None = Depends(get_queue),  # noqa: B008
 ) -> MediaJobOut:
     project = await _owned_project(session, project_id, user)
+    payload = payload.model_dump(mode="json")
+    if skill_id == "cover-image":
+        # cover-image 无平台概念：去掉 MediaIn 的 douyin 默认，
+        # 让 generate_media 的 wechat 兜底生效
+        payload.pop("platform", None)
     job = await create_media_job(
         session=session,
         registry=registry,
         tenant_id=user.tenant_id,
         project=project,
         skill_id=skill_id,
-        payload=payload.model_dump(),
+        payload=payload,
         created_by=user.id,
     )
     await _enqueue_media_job(queue, session, job)
