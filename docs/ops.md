@@ -619,7 +619,21 @@ docker exec newmedia-db-1 psql -U app -d postgres -tAc \
    sudo ./scripts/backup.sh db
    ```
 
-3. **重建并导入**（`DROP DATABASE ... WITH (FORCE)` 会断开现有连接）：
+3. **确认安全备份可用**：第 2 步失败（非零退出或 `status=failed`）时禁止继续，先排除磁盘/数据库故障。
+
+   ```bash
+   cd /opt/newmedia
+   python3 - <<'PY'
+   import json, os
+   d = json.load(open("backups/last-status.json"))
+   assert d["status"] == "ok" and d["kind"] == "db" and d["size_bytes"] > 0, d
+   assert os.path.getsize(d["file"]) == d["size_bytes"]
+   PY
+   ```
+
+   校验不通过（断言失败、文件缺失或大小不符）时同样禁止继续，直到拿到可信的安全备份。
+
+4. **重建并导入**（`DROP DATABASE ... WITH (FORCE)` 会断开现有连接）：
 
    ```bash
    sudo docker compose exec -T db psql -U app -d postgres -c 'DROP DATABASE newmedia WITH (FORCE)'
@@ -628,20 +642,20 @@ docker exec newmedia-db-1 psql -U app -d postgres -tAc \
      < backups/db/<目标>.dump
    ```
 
-4. **补齐迁移**（dump 早于当前代码时；已是 head 则无操作，可安全重复）：
+5. **补齐迁移**（dump 早于当前代码时；已是 head 则无操作，可安全重复）：
 
    ```bash
    sudo docker compose --profile app run --rm migrate
    ```
 
-5. **启动并验证**：
+6. **启动并验证**：
 
    ```bash
    sudo docker compose --profile app up -d --wait
    curl -fsS http://127.0.0.1:8010/health
    ```
 
-6. **回归确认**：登录抽查租户/项目/发布任务；重跑 16.6 演练确认 head 与行数符合预期；记录实际耗时是否满足 RTO 1 小时。
+7. **回归确认**：登录抽查租户/项目/发布任务；重跑 16.6 演练确认 head 与行数符合预期；记录实际耗时是否满足 RTO 1 小时。
 
 `outputs` 的恢复是独立的人工步骤（覆盖同名文件，先确认目标卷状态）：
 
@@ -725,7 +739,7 @@ docker compose --profile app up -d worker
 | `python3: command not found` | 安装 python3；脚本用它写状态文件，缺失会导致失败路径也无法记录状态 |
 | pg_dump 失败 | `docker compose ps db`、`docker compose exec -T db pg_isready -U app`；确认 `DB_NAME/DB_USER` 与库名一致 |
 | outputs 备份失败 | 确认镜像存在：`docker compose --profile app build worker`；确认 `outputs` 卷已挂载到 worker 的 `/data/outputs` |
-| 演练报 alembic 版本不一致 | 用了过旧的 dump；换最新 dump。不要改 dump 或跳过校验；生产恢复后需执行 16.7 第 4 步补迁移 |
+| 演练报 alembic 版本不一致 | 用了过旧的 dump；换最新 dump。不要改 dump 或跳过校验；生产恢复后需执行 16.7 第 5 步补迁移 |
 | 巡检误报 / 通知中心一直有 ops 告警 | 检查 `last-status.json` 的 `finished_at` 与主机时间；确认挂载 `./backups:/backups:ro` 与 `BACKUP_STATUS_PATH`；确认没有把状态文件权限改小 |
 | webhook 未收到 | 检查 `.env` 的 `ALERT_WEBHOOK_URL` 是否为空；用 `curl -fsS -X POST -d '{"event":"test"}' <url>` 验证网络；确认失败发生在脚本内（应用侧事件是 `run_failed`） |
 

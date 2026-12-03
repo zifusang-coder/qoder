@@ -5,7 +5,9 @@ umask 077
 
 DUMP_FILE="${1:-}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SCRATCH_DB="${SCRATCH_DB:-newmedia_restore_check}"
+SCRATCH_DB="newmedia_restore_check"
+# 常量固定：该值会拼进 DDL，禁止任何环境变量覆盖，避免误删生产库。
+if [[ "$SCRATCH_DB" == "newmedia" ]]; then echo "拒绝对生产库执行恢复演练" >&2; exit 3; fi
 DB_SERVICE="${DB_SERVICE:-db}"
 DB_USER="${DB_USER:-app}"
 COMPOSE=(docker compose --project-directory "$ROOT_DIR" -f "$ROOT_DIR/docker-compose.yml")

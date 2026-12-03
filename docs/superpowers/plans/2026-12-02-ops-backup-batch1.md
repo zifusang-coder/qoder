@@ -1,5 +1,7 @@
 # 批次 1（运维保障）实施计划：备份、恢复演练与备份新鲜度告警
 
+> 注：本文件是实施时快照；最终实现以 scripts/*.sh、docker-compose.yml 与 docs/ops.md 为准，实施裁决记录见 .superpowers/sdd/2026-12-02-ops-backup-batch1/progress.md。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 为生产环境补齐数据库每日备份、outputs 每周备份、失败告警、备份新鲜度巡检、恢复演练脚本与运维文档（RPO 24 小时 / RTO 1 小时）。

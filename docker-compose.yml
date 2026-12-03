@@ -19,6 +19,7 @@ x-app-env: &app-env
   # 备份新鲜度检查：worker 定时读取 /backups/last-status.json
   BACKUP_CHECK_ENABLED: ${BACKUP_CHECK_ENABLED:-true}
   BACKUP_STATUS_PATH: /backups/last-status.json
+  BACKUP_MAX_AGE_HOURS: ${BACKUP_MAX_AGE_HOURS:-26}
   # 热榜抓取可选项：官方源 Cookie 与聚合源（如 RSSHub）接入
   TRENDS_WEIBO_COOKIE: ${TRENDS_WEIBO_COOKIE:-}
   TRENDS_ZHIHU_COOKIE: ${TRENDS_ZHIHU_COOKIE:-}

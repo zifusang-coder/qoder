@@ -33,6 +33,12 @@ chmod 700 "$BACKUP_DIR/db" "$BACKUP_DIR/outputs"
 # 顶层目录 0755：容器内 appuser(10001) 需要穿越 /backups 读取状态文件；dump 子目录仍为 0700。
 chmod 755 "$BACKUP_DIR"
 
+# 尽力而为的并发锁：Linux 有 flock 时生效；macOS 无 flock 自动降级为不加锁。
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$BACKUP_DIR/.backup.lock"
+  flock -n 9 || { log "已有备份在运行，跳过"; exit 0; }
+fi
+
 write_status() {  # status kind file size error
   STATUS_VALUE="$1" KIND_VALUE="$2" FILE_VALUE="$3" SIZE_VALUE="$4" ERROR_VALUE="$5" \
   STATUS_FILE="$STATUS_FILE" DURATION_VALUE="$(( $(date +%s) - started_epoch ))" \
@@ -68,12 +74,14 @@ notify_failure() {  # error_code
     url="$(grep -E '^ALERT_WEBHOOK_URL=' "$ENV_FILE" | tail -n1 | cut -d= -f2- || true)"
   fi
   [[ -z "$url" ]] && return 0
+  # 用 python3 生成 JSON，避免 KIND/错误码中的特殊字符破坏报文。
+  local body
+  body="$(KIND="$KIND" TARGET="${target:-backup}" CODE="$code" python3 -c 'import json,os;print(json.dumps({"app":"newmedia","event":"backup_failed","kind":os.environ["KIND"],"resource_id":os.environ["TARGET"],"tenant_id":"","error_code":os.environ["CODE"]}))')"
   curl -fsS --max-time 3 -X POST -H 'Content-Type: application/json' \
-    --data "{\"app\":\"newmedia\",\"event\":\"backup_failed\",\"kind\":\"$KIND\",\"resource_id\":\"${target:-backup}\",\"tenant_id\":\"\",\"error_code\":\"$code\"}" \
-    "$url" >/dev/null || log "webhook 投递失败"
+    --data "$body" "$url" >/dev/null || log "webhook 投递失败"
 }
 
-cleanup_tmp() { rm -f "$BACKUP_DIR/$KIND"/*.tmp 2>/dev/null || true; }
+cleanup_tmp() { rm -f "$BACKUP_DIR/$KIND"/*.tmp.* 2>/dev/null || true; }
 
 on_error() {
   local code=$?
@@ -89,13 +97,14 @@ trap cleanup_tmp EXIT
 
 backup_db() {
   target="$BACKUP_DIR/db/newmedia-$timestamp.dump"
+  local tmp="$target.tmp.$$"
   log "开始数据库备份 -> $target"
   "${COMPOSE[@]}" exec -T "$DB_SERVICE" \
-    pg_dump -U "$DB_USER" -d "$DB_NAME" -Fc > "$target.tmp"
+    pg_dump -U "$DB_USER" -d "$DB_NAME" -Fc > "$tmp"
   local size
-  size="$(wc -c < "$target.tmp" | tr -d ' ')"
-  [[ "$size" -gt 0 ]] || { log "备份文件为空"; rm -f "$target.tmp"; return 1; }
-  mv "$target.tmp" "$target"
+  size="$(wc -c < "$tmp" | tr -d ' ')"
+  [[ "$size" -gt 0 ]] || { log "备份文件为空"; rm -f "$tmp"; return 1; }
+  mv "$tmp" "$target"
   chmod 600 "$target"
   find "$BACKUP_DIR/db" -type f -name '*.dump' -mtime +"$DB_RETENTION_DAYS" -delete
   write_status "ok" "db" "$target" "$size" ""
@@ -104,13 +113,14 @@ backup_db() {
 
 backup_outputs() {
   target="$BACKUP_DIR/outputs/outputs-$timestamp.tar.gz"
+  local tmp="$target.tmp.$$"
   log "开始 outputs 备份 -> $target"
   "${COMPOSE[@]}" run --rm --no-deps -T worker \
-    tar -czf - -C /data/outputs . > "$target.tmp"
+    tar -czf - -C /data/outputs . > "$tmp"
   local size
-  size="$(wc -c < "$target.tmp" | tr -d ' ')"
-  [[ "$size" -gt 0 ]] || { log "备份文件为空"; rm -f "$target.tmp"; return 1; }
-  mv "$target.tmp" "$target"
+  size="$(wc -c < "$tmp" | tr -d ' ')"
+  [[ "$size" -gt 0 ]] || { log "备份文件为空"; rm -f "$tmp"; return 1; }
+  mv "$tmp" "$target"
   chmod 600 "$target"
   find "$BACKUP_DIR/outputs" -type f -name '*.tar.gz' -mtime +"$OUTPUTS_RETENTION_DAYS" -delete
   write_status "ok" "outputs" "$target" "$size" ""
