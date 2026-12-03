@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     admin_password: str = "admin12345"
     skills_dir: Path = ROOT_DIR / "skills"
     outputs_dir: Path = ROOT_DIR / "outputs"
+    backup_status_path: Path = Path("/backups/last-status.json")
+    backup_max_age_hours: int = 26
+    backup_check_enabled: bool = False
     storage_backend: Literal["local", "s3"] = "local"
     storage_s3_endpoint: str = ""
     storage_s3_bucket: str = ""
