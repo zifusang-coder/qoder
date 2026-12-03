@@ -576,7 +576,7 @@ sudo tail -n 50 /var/log/newmedia-backup.log
 sudo ls -lh backups/db backups/outputs
 ```
 
-脚本只接受 `db|outputs` 两个参数，其他值退出码 2。成功输出以 `[backup] <UTC时间> ...完成` 结束，
+脚本接受 `db|outputs`，省略参数时默认 `db`，其他值退出码 2。成功输出以 `[backup] <UTC时间> ...完成` 结束，
 失败会写 `status=failed`、`error` 字段与退出码，并尝试投递 webhook（见 16.8）。
 `outputs` 备份需要 `newmedia-worker` 镜像存在；代码变更后先
 `sudo docker compose --profile app build migrate worker`。
@@ -667,7 +667,7 @@ sudo docker compose --profile app run --rm -T worker sh -c 'tar -xzf - -C /data/
    `failed`（最近一次失败）、`stale`（超过 26 小时）、`unreadable`（权限或 IO 读不到）。
 3. **通知中心**：平台管理员（且仅平台管理员）在铃铛看到 `kind=ops` 的 error 条目，标题为
    「生产备份未更新」（`missing`/`stale`）或「生产备份失败」（`failed`/`invalid`/`unreadable`），详情说明原因
-   （`stale` 时含年龄/阈值），链接到 `/settings`。该条目与巡检共用 05:10 的判定，但按请求实时读取状态文件。
+   （`stale` 时含年龄/阈值），链接到 `/settings`。该条目与巡检使用同一判定（26 小时阈值），但按请求实时读取状态文件，不受 05:10 执行时间限制。
 
 **`backup_failed` 与 `run_failed` 的区别**：前者只由 `backup.sh` 失败产生，带备份类型与产物路径，没有租户，
 也不写 Prometheus 指标（指标在应用进程内）；后者是应用运行时统一失败事件，备份新鲜度也走它。
