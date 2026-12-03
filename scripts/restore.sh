@@ -10,7 +10,7 @@ DB_SERVICE="${DB_SERVICE:-db}"
 DB_USER="${DB_USER:-app}"
 COMPOSE=(docker compose --project-directory "$ROOT_DIR" -f "$ROOT_DIR/docker-compose.yml")
 
-if [[ -z "$DUMP_FILE" || ! -f "$DUMP_FILE" ]]; then
+if [[ ! -s "$DUMP_FILE" ]]; then
   echo "用法: scripts/restore.sh backups/db/newmedia-<时间戳>.dump" >&2
   exit 2
 fi
@@ -29,7 +29,14 @@ drop_scratch
 "${COMPOSE[@]}" exec -T "$DB_SERVICE" pg_restore -U "$DB_USER" -d "$SCRATCH_DB" \
   --no-owner --no-privileges < "$DUMP_FILE"
 
-head_rev="$("${COMPOSE[@]}" run --rm --no-deps -T migrate sh -c 'alembic heads' | awk 'NR==1{print $1}')"
+heads_output="$("${COMPOSE[@]}" run --rm --no-deps -T migrate sh -c 'alembic heads' | awk 'NF')"
+head_count="$(printf '%s\n' "$heads_output" | grep -c '[^[:space:]]' || true)"
+if [[ "$head_count" -gt 1 ]]; then
+  echo "alembic 存在多个 head，无法自动校验:" >&2
+  printf '%s\n' "$heads_output" >&2
+  exit 1
+fi
+head_rev="$(printf '%s\n' "$heads_output" | awk 'NR==1{print $1}')"
 db_rev="$("${COMPOSE[@]}" exec -T "$DB_SERVICE" psql -U "$DB_USER" -d "$SCRATCH_DB" -tAc \
   "SELECT version_num FROM alembic_version")"
 if [[ "$db_rev" != "$head_rev" ]]; then

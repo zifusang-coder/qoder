@@ -16,6 +16,12 @@ OUTPUTS_RETENTION_DAYS="${OUTPUTS_RETENTION_DAYS:-28}"
 ENV_FILE="${ENV_FILE:-$ROOT_DIR/.env}"
 COMPOSE=(docker compose --project-directory "$ROOT_DIR" -f "$ROOT_DIR/docker-compose.yml")
 
+# 先校验 KIND，避免任意 argv 值进入状态文件 / webhook JSON。
+case "$KIND" in
+  db|outputs) ;;
+  *) echo "用法: scripts/backup.sh [db|outputs]" >&2; exit 2 ;;
+esac
+
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 started_epoch="$(date +%s)"
 target=""
@@ -41,13 +47,17 @@ payload = {
     "file": os.environ["FILE_VALUE"],
     "size_bytes": int(os.environ["SIZE_VALUE"] or 0),
     "duration_seconds": int(os.environ["DURATION_VALUE"]),
-    "finished_at": datetime.datetime.now(datetime.UTC).isoformat(),
+    "finished_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     "error": os.environ["ERROR_VALUE"],
 }
-with open(os.environ["STATUS_FILE"], "w", encoding="utf-8") as fh:
+# 状态文件不含凭据，固定 0644 以便容器内 10001 读取；先写临时文件再原子替换。
+target = os.environ["STATUS_FILE"]
+tmp = target + ".tmp"
+with open(tmp, "w", encoding="utf-8") as fh:
     json.dump(payload, fh, ensure_ascii=False)
+os.chmod(tmp, 0o644)
+os.replace(tmp, target)
 PY
-  chmod 644 "$STATUS_FILE"  # 状态文件不含凭据，需对容器内 10001 可读
 }
 
 notify_failure() {  # error_code
@@ -63,7 +73,7 @@ notify_failure() {  # error_code
     "$url" >/dev/null || log "webhook 投递失败"
 }
 
-cleanup_tmp() { rm -f "$BACKUP_DIR"/db/*.tmp "$BACKUP_DIR"/outputs/*.tmp 2>/dev/null || true; }
+cleanup_tmp() { rm -f "$BACKUP_DIR/$KIND"/*.tmp 2>/dev/null || true; }
 
 on_error() {
   local code=$?
@@ -82,11 +92,11 @@ backup_db() {
   log "开始数据库备份 -> $target"
   "${COMPOSE[@]}" exec -T "$DB_SERVICE" \
     pg_dump -U "$DB_USER" -d "$DB_NAME" -Fc > "$target.tmp"
+  local size
+  size="$(wc -c < "$target.tmp" | tr -d ' ')"
+  [[ "$size" -gt 0 ]] || { log "备份文件为空"; rm -f "$target.tmp"; return 1; }
   mv "$target.tmp" "$target"
   chmod 600 "$target"
-  local size
-  size="$(wc -c < "$target" | tr -d ' ')"
-  [[ "$size" -gt 0 ]] || { log "备份文件为空"; return 1; }
   find "$BACKUP_DIR/db" -type f -name '*.dump' -mtime +"$DB_RETENTION_DAYS" -delete
   write_status "ok" "db" "$target" "$size" ""
   log "数据库备份完成 size=$size"
@@ -97,11 +107,11 @@ backup_outputs() {
   log "开始 outputs 备份 -> $target"
   "${COMPOSE[@]}" run --rm --no-deps -T worker \
     tar -czf - -C /data/outputs . > "$target.tmp"
+  local size
+  size="$(wc -c < "$target.tmp" | tr -d ' ')"
+  [[ "$size" -gt 0 ]] || { log "备份文件为空"; rm -f "$target.tmp"; return 1; }
   mv "$target.tmp" "$target"
   chmod 600 "$target"
-  local size
-  size="$(wc -c < "$target" | tr -d ' ')"
-  [[ "$size" -gt 0 ]] || { log "备份文件为空"; return 1; }
   find "$BACKUP_DIR/outputs" -type f -name '*.tar.gz' -mtime +"$OUTPUTS_RETENTION_DAYS" -delete
   write_status "ok" "outputs" "$target" "$size" ""
   log "outputs 备份完成 size=$size"
