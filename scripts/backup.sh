@@ -23,7 +23,9 @@ target=""
 log() { printf '[backup] %s %s\n' "$(date -u +%FT%TZ)" "$*"; }
 
 mkdir -p "$BACKUP_DIR/db" "$BACKUP_DIR/outputs"
-chmod 700 "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR/db" "$BACKUP_DIR/outputs"
+# 顶层目录 0755：容器内 appuser(10001) 需要穿越 /backups 读取状态文件；dump 子目录仍为 0700。
+chmod 755 "$BACKUP_DIR"
 
 write_status() {  # status kind file size error
   STATUS_VALUE="$1" KIND_VALUE="$2" FILE_VALUE="$3" SIZE_VALUE="$4" ERROR_VALUE="$5" \
@@ -45,7 +47,7 @@ payload = {
 with open(os.environ["STATUS_FILE"], "w", encoding="utf-8") as fh:
     json.dump(payload, fh, ensure_ascii=False)
 PY
-  chmod 600 "$STATUS_FILE"
+  chmod 644 "$STATUS_FILE"  # 状态文件不含凭据，需对容器内 10001 可读
 }
 
 notify_failure() {  # error_code
