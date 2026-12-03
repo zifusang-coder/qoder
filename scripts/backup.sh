@@ -33,10 +33,10 @@ chmod 700 "$BACKUP_DIR/db" "$BACKUP_DIR/outputs"
 # 顶层目录 0755：容器内 appuser(10001) 需要穿越 /backups 读取状态文件；dump 子目录仍为 0700。
 chmod 755 "$BACKUP_DIR"
 
-# 尽力而为的并发锁：Linux 有 flock 时生效；macOS 无 flock 自动降级为不加锁。
+# 尽力而为的并发锁：按类型隔离，db 与 outputs 可并行；Linux 有 flock 时生效，macOS 自动降级。
 if command -v flock >/dev/null 2>&1; then
-  exec 9>"$BACKUP_DIR/.backup.lock"
-  flock -n 9 || { log "已有备份在运行，跳过"; exit 0; }
+  exec 9>"$BACKUP_DIR/.backup-$KIND.lock"
+  flock -n 9 || { log "已有 $KIND 备份在运行，跳过"; exit 0; }
 fi
 
 write_status() {  # status kind file size error

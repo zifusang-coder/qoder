@@ -506,6 +506,8 @@ def _finalize_items(items: list[dict]) -> dict[str, Any]:
         counts[item["kind"]] += 1
     limited = [i for i in sorted_items if i["kind"] != "ops"][:ITEM_LIMIT]
     limited += [i for i in sorted_items if i["kind"] == "ops"]
+    # ops 在截断后追加，需重新排序，避免新的备份告警沉到底部。
+    limited.sort(key=_sort_key, reverse=True)
     return {"items": limited, "counts": counts}
 
 
