@@ -33,6 +33,7 @@ def _run(payload, tmp_path, base_color=(30, 60, 120), unset_outputs_dir=False):
         text=True,
         env=env,
         timeout=60,
+        check=False,
     )
     return proc, out_dir
 
@@ -107,6 +108,6 @@ def test_render_cover_rejects_missing_image(tmp_path):
     proc = subprocess.run(
         [sys.executable, str(SCRIPT)],
         input=json.dumps(payload), capture_output=True, text=True,
-        env={**os.environ, "OUTPUTS_DIR": str(tmp_path)}, timeout=60,
+        env={**os.environ, "OUTPUTS_DIR": str(tmp_path)}, timeout=60, check=False,
     )
     assert proc.returncode != 0
