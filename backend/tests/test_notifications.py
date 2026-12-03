@@ -475,3 +475,35 @@ async def test_ops_notification_missing_status_has_created_at(
     assert ops[0]["title"] == "生产备份未更新"
     assert "缺失" in ops[0]["detail"]
     assert ops[0]["created_at"] is not None
+
+
+def test_finalize_items_keeps_ops_alert_past_limit():
+    from app.services import notifications
+
+    now = datetime.now(UTC)
+    items = [
+        {
+            "id": f"topic:{index}",
+            "kind": "topic",
+            "created_at": (now - timedelta(minutes=index)).isoformat(),
+        }
+        for index in range(notifications.ITEM_LIMIT + 1)
+    ]
+    # 备份告警时间很旧，若普通截断会被 31 条更新项挤出。
+    items.append(
+        {
+            "id": "ops:backup",
+            "kind": "ops",
+            "created_at": (now - timedelta(days=30)).isoformat(),
+        }
+    )
+
+    feed = notifications._finalize_items(items)
+
+    assert feed["counts"]["ops"] == 1
+    assert feed["counts"]["topic"] == notifications.ITEM_LIMIT + 1
+    non_ops = [item for item in feed["items"] if item["kind"] != "ops"]
+    assert len(non_ops) == notifications.ITEM_LIMIT
+    assert any(item["id"] == "ops:backup" for item in feed["items"])
+    assert feed["items"][-1]["id"] == "ops:backup"
+

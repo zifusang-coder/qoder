@@ -494,6 +494,21 @@ async def _ops_items() -> list[dict]:
     ]
 
 
+def _finalize_items(items: list[dict]) -> dict[str, Any]:
+    """排序、计数并按 ITEM_LIMIT 截断。
+
+    counts 基于完整列表计算，不受截断影响；ops 告警不受限额约束，
+    避免较早的备份告警被大量业务项挤出。
+    """
+    sorted_items = sorted(items, key=_sort_key, reverse=True)
+    counts = {kind: 0 for kind in KINDS}
+    for item in sorted_items:
+        counts[item["kind"]] += 1
+    limited = [i for i in sorted_items if i["kind"] != "ops"][:ITEM_LIMIT]
+    limited += [i for i in sorted_items if i["kind"] == "ops"]
+    return {"items": limited, "counts": counts}
+
+
 async def collect_notifications(
     session: AsyncSession, tenant_id: str, *, include_ops: bool = False
 ) -> dict[str, Any]:
@@ -508,9 +523,4 @@ async def collect_notifications(
     items.extend(await _trend_source_items(session))
     if include_ops:
         items.extend(await _ops_items())
-    items.sort(key=_sort_key, reverse=True)
-    items = items[:ITEM_LIMIT]
-    counts = {kind: 0 for kind in KINDS}
-    for item in items:
-        counts[item["kind"]] += 1
-    return {"items": items, "counts": counts}
+    return _finalize_items(items)
