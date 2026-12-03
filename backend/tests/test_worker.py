@@ -974,6 +974,34 @@ async def test_backup_freshness_check_alerts_stale(monkeypatch, tmp_path):
     assert calls and calls[0]["kind"] == "backup"
     assert calls[0]["resource_id"] == "last-status"
     assert calls[0]["error_code"] == "stale"
+    assert calls[0]["tenant_id"] is None
+
+
+async def test_backup_freshness_check_healthy(monkeypatch, tmp_path):
+    fresh = tmp_path / "last-status.json"
+    fresh.write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "kind": "db",
+                "finished_at": datetime.now(UTC).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls: list[dict] = []
+
+    async def fake_report_failure(**kwargs):
+        calls.append(kwargs)
+
+    settings = get_settings().model_copy(
+        update={"backup_check_enabled": True, "backup_status_path": fresh}
+    )
+    monkeypatch.setattr("app.worker.get_settings", lambda: settings)
+    monkeypatch.setattr("app.worker.report_failure", fake_report_failure)
+
+    assert await backup_freshness_check() == {"status": "ok"}
+    assert calls == []
 
 
 async def test_backup_freshness_check_skips_when_disabled(monkeypatch):

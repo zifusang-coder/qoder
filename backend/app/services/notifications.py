@@ -487,7 +487,9 @@ async def _ops_items() -> list[dict]:
             detail=detail,
             href="/settings",
             ref="backup",
-            at=health.finished_at,
+            # missing/unreadable/invalid 时没有 finished_at，用当前时间兜底，
+            # 避免最严重的告警因 created_at 为空被排到最后。
+            at=health.finished_at or datetime.now(UTC),
         )
     ]
 

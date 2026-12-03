@@ -453,3 +453,25 @@ async def test_ops_notification_requires_platform_admin_and_enabled(
         db_session, DEFAULT_TENANT_ID, include_ops=True
     )
     assert off["counts"]["ops"] == 0
+
+
+async def test_ops_notification_missing_status_has_created_at(
+    db_session, monkeypatch, tmp_path
+):
+    from app.config import get_settings
+    from app.services import notifications
+
+    missing = tmp_path / "last-status.json"
+    enabled = get_settings().model_copy(
+        update={"backup_check_enabled": True, "backup_status_path": missing}
+    )
+    monkeypatch.setattr(notifications, "get_settings", lambda: enabled)
+
+    feed = await notifications.collect_notifications(
+        db_session, DEFAULT_TENANT_ID, include_ops=True
+    )
+    ops = [item for item in feed["items"] if item["kind"] == "ops"]
+    assert len(ops) == 1
+    assert ops[0]["title"] == "生产备份未更新"
+    assert "缺失" in ops[0]["detail"]
+    assert ops[0]["created_at"] is not None
