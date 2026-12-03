@@ -51,8 +51,10 @@ from app.publish.adapters import adapter_for
 from app.publish.base import PublishConfigError, PublisherAdapter, PublishError
 from app.publish.registry import AUTO_PUBLISH_PAIRS
 from app.publish.state import InvalidTransition
+from app.services.alerts import report_failure
 from app.services.audit import record_best_effort
 from app.services.audit_retention import archive_expired_audit_logs
+from app.services.backup import read_backup_health
 from app.services.media import run_media_job
 from app.services.publish import (
     ContentChanged,
@@ -1325,6 +1327,34 @@ async def refresh_metrics_job(
     return summary
 
 
+async def backup_freshness_check(
+    _ctx: dict | None = None,
+    *,
+    now: datetime | None = None,
+) -> dict | None:
+    """校验最近一次备份是否在阈值内；失败只告警，不影响其他定时任务。"""
+    settings = get_settings()
+    if not settings.backup_check_enabled:
+        return None
+    moment = now or datetime.now(UTC)
+    health = await asyncio.to_thread(
+        read_backup_health,
+        settings.backup_status_path,
+        now=moment,
+        max_age_hours=settings.backup_max_age_hours,
+    )
+    if health.ok:
+        return {"status": "ok"}
+    logger.warning("备份新鲜度检查未通过 reason=%s", health.reason)
+    await report_failure(
+        kind="backup",
+        resource_id="last-status",
+        tenant_id=None,
+        error_code=health.reason,
+    )
+    return {"status": "failed", "reason": health.reason}
+
+
 class WorkerSettings:
     functions: ClassVar[list] = [
         process_media_job,
@@ -1347,6 +1377,7 @@ class WorkerSettings:
         cron(archive_audit_logs, hour=3, minute=15, job_id="audit-archive"),
         cron(refresh_trends_job, minute={0, 20, 40}, job_id="trend-refresh"),
         cron(refresh_metrics_job, hour=22, minute=10, job_id="metrics-refresh"),
+        cron(backup_freshness_check, hour=5, minute=10, job_id="backup-freshness"),
     ]
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)
     job_timeout = 600

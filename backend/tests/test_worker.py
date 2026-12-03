@@ -1,3 +1,4 @@
+import json
 import logging
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -8,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.main  # noqa: F401  # 先注册全部模型，create_all 才能建全表
-from app.config import DEFAULT_TENANT_ID
+from app.config import DEFAULT_TENANT_ID, get_settings
 from app.errors import AppError
 from app.models.audit import AuditLog
 from app.models.base import Base
@@ -27,6 +28,7 @@ from app.worker import (
     STALE_PUBLISH_MESSAGE,
     WorkerSettings,
     archive_audit_logs,
+    backup_freshness_check,
     fire_due_workflow_schedules,
     list_due_jobs,
     process_media_job,
@@ -889,7 +891,7 @@ def test_worker_settings_wire_cron():
         run_agent_job,
         run_workflow_job,
     ]
-    assert len(WorkerSettings.cron_jobs) == 7
+    assert len(WorkerSettings.cron_jobs) == 8
     (
         publish_cron,
         schedule_cron,
@@ -898,6 +900,7 @@ def test_worker_settings_wire_cron():
         archive_cron,
         trends_cron,
         metrics_cron,
+        backup_cron,
     ) = WorkerSettings.cron_jobs
     assert publish_cron.job_id == "publish-due-jobs"
     assert publish_cron.coroutine is publish_due_jobs
@@ -934,7 +937,57 @@ def test_worker_settings_wire_cron():
     assert metrics_cron.coroutine is refresh_metrics_job
     assert metrics_cron.hour == 22
     assert metrics_cron.minute == 10
+    # 每天 05:10 校验最近一次备份是否在 26 小时内
+    assert backup_cron.job_id == "backup-freshness"
+    assert backup_cron.coroutine is backup_freshness_check
+    assert backup_cron.hour == 5
+    assert backup_cron.minute == 10
     assert WorkerSettings.job_timeout == 600
+
+
+async def test_backup_freshness_check_alerts_stale(monkeypatch, tmp_path):
+    stale = tmp_path / "last-status.json"
+    stale.write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "kind": "db",
+                "finished_at": (datetime.now(UTC) - timedelta(hours=40)).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls: list[dict] = []
+
+    async def fake_report_failure(**kwargs):
+        calls.append(kwargs)
+
+    settings = get_settings().model_copy(
+        update={"backup_check_enabled": True, "backup_status_path": stale}
+    )
+    monkeypatch.setattr("app.worker.get_settings", lambda: settings)
+    monkeypatch.setattr("app.worker.report_failure", fake_report_failure)
+
+    result = await backup_freshness_check()
+
+    assert result == {"status": "failed", "reason": "stale"}
+    assert calls and calls[0]["kind"] == "backup"
+    assert calls[0]["resource_id"] == "last-status"
+    assert calls[0]["error_code"] == "stale"
+
+
+async def test_backup_freshness_check_skips_when_disabled(monkeypatch):
+    calls: list[dict] = []
+
+    async def fake_report_failure(**kwargs):
+        calls.append(kwargs)
+
+    settings = get_settings().model_copy(update={"backup_check_enabled": False})
+    monkeypatch.setattr("app.worker.get_settings", lambda: settings)
+    monkeypatch.setattr("app.worker.report_failure", fake_report_failure)
+
+    assert await backup_freshness_check() is None
+    assert calls == []
 
 
 async def test_archive_audit_logs_exports_and_deletes_expired(

@@ -103,7 +103,7 @@ describe("labels and tones", () => {
           href: "/analytics", created_at: null,
         },
       ],
-      counts: { approval: 0, review: 0, failure: 0, topic: 0, metrics_unmatched: 1, trend_source: 0 },
+      counts: { approval: 0, review: 0, failure: 0, topic: 0, metrics_unmatched: 1, trend_source: 0, ops: 0 },
     };
     expect(feed.counts.metrics_unmatched).toBe(1);
     expect(kindLabel("metrics_unmatched")).toBe("数据回收");
@@ -118,7 +118,7 @@ describe("labels and tones", () => {
           href: "/topics", created_at: null,
         },
       ],
-      counts: { approval: 0, review: 0, failure: 0, topic: 0, metrics_unmatched: 0, trend_source: 1 },
+      counts: { approval: 0, review: 0, failure: 0, topic: 0, metrics_unmatched: 0, trend_source: 1, ops: 0 },
     };
     expect(feed.counts.trend_source).toBe(1);
     expect(kindLabel("trend_source")).toBe("热榜");
@@ -133,8 +133,13 @@ describe("labels and tones", () => {
       topic: 0,
       metrics_unmatched: 0,
       trend_source: 0,
+      ops: 0,
     });
     expect(EMPTY_FEED.counts.trend_source).toBe(0);
+  });
+
+  it("labels ops kind", () => {
+    expect(kindLabel("ops")).toBe("运维");
   });
 });
 

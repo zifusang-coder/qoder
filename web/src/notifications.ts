@@ -4,7 +4,8 @@ export type NotificationKind =
   | "failure"
   | "topic"
   | "metrics_unmatched"
-  | "trend_source";
+  | "trend_source"
+  | "ops";
 export type NotificationSeverity = "warn" | "error" | "info";
 
 export interface AppNotification {
@@ -27,7 +28,15 @@ export const SEEN_STORAGE_KEY = "newmedia.notifications.seen";
 
 export const EMPTY_FEED: NotificationFeed = {
   items: [],
-  counts: { approval: 0, review: 0, failure: 0, topic: 0, metrics_unmatched: 0, trend_source: 0 },
+  counts: {
+    approval: 0,
+    review: 0,
+    failure: 0,
+    topic: 0,
+    metrics_unmatched: 0,
+    trend_source: 0,
+    ops: 0,
+  },
 };
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -38,6 +47,7 @@ const SOURCE_LABELS: Record<string, string> = {
   topic: "选题建议",
   metrics: "数据回收",
   trends: "热榜",
+  backup: "备份",
 };
 
 const KIND_LABELS: Record<NotificationKind, string> = {
@@ -47,6 +57,7 @@ const KIND_LABELS: Record<NotificationKind, string> = {
   topic: "选题建议",
   metrics_unmatched: "数据回收",
   trend_source: "热榜",
+  ops: "运维",
 };
 
 const MINUTE_MS = 60_000;

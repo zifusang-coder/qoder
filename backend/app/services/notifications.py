@@ -4,12 +4,14 @@
 详细原因仍留在各自页面的受控展示里。
 """
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.models.agent import AgentApproval, AgentRun
 from app.models.analytics import AnalyticsUnmatchedArticle
 from app.models.media import MediaJob
@@ -17,6 +19,7 @@ from app.models.project import Content
 from app.models.publish import PlatformAccount, PublishJob
 from app.models.topic import TopicIdea, TrendSourceHealth
 from app.models.workflow import WorkflowApproval, WorkflowRun
+from app.services.backup import read_backup_health
 
 FAILURE_WINDOW = timedelta(days=7)
 FAILED_PUBLISH_STATUSES = ("precheck_failed", "export_failed", "publish_failed")
@@ -36,7 +39,15 @@ PLATFORM_LABELS = {
     "aggregator": "聚合源",
 }
 
-KINDS = ("approval", "review", "failure", "topic", "metrics_unmatched", "trend_source")
+KINDS = (
+    "approval",
+    "review",
+    "failure",
+    "topic",
+    "metrics_unmatched",
+    "trend_source",
+    "ops",
+)
 
 
 def _excerpt(text: str, limit: int = DETAIL_CHARS) -> str:
@@ -442,8 +453,47 @@ async def _trend_source_items(session: AsyncSession) -> list[dict]:
     return items
 
 
+async def _ops_items() -> list[dict]:
+    """平台运维告警：备份新鲜度。仅平台管理员可见，且需显式启用检查。"""
+    settings = get_settings()
+    if not settings.backup_check_enabled:
+        return []
+    health = await asyncio.to_thread(
+        read_backup_health,
+        settings.backup_status_path,
+        now=datetime.now(UTC),
+        max_age_hours=settings.backup_max_age_hours,
+    )
+    if health.ok:
+        return []
+    if health.reason == "stale":
+        detail = (
+            f"最近成功备份 {health.age_hours:.1f} 小时前，"
+            f"超过 {settings.backup_max_age_hours} 小时阈值"
+        )
+    elif health.reason == "missing":
+        detail = "备份状态文件缺失，备份任务可能未安装"
+    elif health.reason == "failed":
+        detail = "最近一次备份失败，请查看备份日志"
+    else:
+        detail = "备份状态文件无法解析"
+    title = "生产备份未更新" if health.reason in ("missing", "stale") else "生产备份失败"
+    return [
+        _item(
+            kind="ops",
+            source="backup",
+            severity="error",
+            title=title,
+            detail=detail,
+            href="/settings",
+            ref="backup",
+            at=health.finished_at,
+        )
+    ]
+
+
 async def collect_notifications(
-    session: AsyncSession, tenant_id: str
+    session: AsyncSession, tenant_id: str, *, include_ops: bool = False
 ) -> dict[str, Any]:
     items: list[dict] = []
     items.extend(await _agent_approval_items(session, tenant_id))
@@ -454,6 +504,8 @@ async def collect_notifications(
     items.extend(await _unmatched_metrics_items(session, tenant_id))
     items.extend(await _metrics_disabled_items(session, tenant_id))
     items.extend(await _trend_source_items(session))
+    if include_ops:
+        items.extend(await _ops_items())
     items.sort(key=_sort_key, reverse=True)
     items = items[:ITEM_LIMIT]
     counts = {kind: 0 for kind in KINDS}

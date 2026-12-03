@@ -144,6 +144,7 @@ async def test_notifications_aggregate_attention_items(client, db_session):
         "topic": 0,
         "metrics_unmatched": 0,
         "trend_source": 0,
+        "ops": 0,
     }
     by_id = {item["id"]: item for item in items}
 
@@ -189,6 +190,7 @@ async def test_notifications_ignore_other_tenants(client, db_session, tenant_fac
         "topic": 0,
         "metrics_unmatched": 0,
         "trend_source": 0,
+        "ops": 0,
     }
 
 
@@ -405,3 +407,49 @@ async def test_trend_source_stale_recovery_no_item(db_session):
     feed = await collect_notifications(db_session, DEFAULT_TENANT_ID)
     assert feed["counts"]["trend_source"] == 0
     assert all(item["kind"] != "trend_source" for item in feed["items"])
+
+
+async def test_ops_notification_requires_platform_admin_and_enabled(
+    db_session, monkeypatch, tmp_path
+):
+    from app.config import get_settings
+    from app.services import notifications
+
+    stale = tmp_path / "last-status.json"
+    stale.write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "kind": "db",
+                "finished_at": "2020-01-01T00:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    enabled = get_settings().model_copy(
+        update={"backup_check_enabled": True, "backup_status_path": stale}
+    )
+    monkeypatch.setattr(notifications, "get_settings", lambda: enabled)
+
+    feed = await notifications.collect_notifications(
+        db_session, DEFAULT_TENANT_ID, include_ops=True
+    )
+    ops = [item for item in feed["items"] if item["kind"] == "ops"]
+    assert len(ops) == 1
+    assert ops[0]["severity"] == "error"
+    assert ops[0]["title"] == "生产备份未更新"
+    assert "超过 26 小时阈值" in ops[0]["detail"]
+    assert ops[0]["href"] == "/settings"
+    assert feed["counts"]["ops"] == 1
+
+    hidden = await notifications.collect_notifications(db_session, DEFAULT_TENANT_ID)
+    assert hidden["counts"]["ops"] == 0
+
+    disabled = get_settings().model_copy(
+        update={"backup_check_enabled": False, "backup_status_path": stale}
+    )
+    monkeypatch.setattr(notifications, "get_settings", lambda: disabled)
+    off = await notifications.collect_notifications(
+        db_session, DEFAULT_TENANT_ID, include_ops=True
+    )
+    assert off["counts"]["ops"] == 0

@@ -35,7 +35,9 @@ async def list_notifications(
     user: User = Depends(viewer_access),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> NotificationsOut:
-    payload = await collect_notifications(session, user.tenant_id)
+    payload = await collect_notifications(
+        session, user.tenant_id, include_ops=user.is_platform_admin
+    )
     return NotificationsOut(**payload)
 
 
@@ -45,9 +47,12 @@ async def stream_notifications(
     user: User = Depends(viewer_access),  # noqa: B008
 ) -> EventSourceResponse:
     tenant_id = user.tenant_id
+    include_ops = user.is_platform_admin
 
     async def load(read: AsyncSession) -> dict[str, Any]:
-        return await collect_notifications(read, tenant_id)
+        return await collect_notifications(
+            read, tenant_id, include_ops=include_ops
+        )
 
     # 通知中心常驻订阅：没有终态，客户端断开即结束；
     # frames 用于一次性快照（集成测试或 curl 冒烟）。
