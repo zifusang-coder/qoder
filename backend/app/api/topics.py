@@ -85,6 +85,7 @@ class TopicIn(BaseModel):
 
 
 class TopicPatch(BaseModel):
+    title: str | None = Field(default=None, max_length=300)
     status: str | None = None
     angle: str | None = None
 
@@ -398,12 +399,25 @@ async def update_topic(
     session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> TopicOut:
     idea = await _owned_topic(session, topic_id, user)
+    changed: list[str] = []
+    if payload.title is not None:
+        title = payload.title.strip()
+        if not title:
+            raise AppError("invalid_arguments", "标题不能为空", 422)
+        if title != idea.title:
+            changed.append("title")
+        idea.title = title
     if payload.status is not None:
         if payload.status not in TOPIC_STATUSES:
             raise AppError("invalid_arguments", "状态不合法", 422)
+        if payload.status != idea.status:
+            changed.append("status")
         idea.status = payload.status
     if payload.angle is not None:
-        idea.angle = payload.angle.strip()
+        angle = payload.angle.strip()
+        if angle != idea.angle:
+            changed.append("angle")
+        idea.angle = angle
     await record(
         session,
         tenant_id=user.tenant_id,
@@ -411,7 +425,7 @@ async def update_topic(
         actor=user,
         resource_type="topic_idea",
         resource_id=str(idea.id),
-        detail={"status": idea.status},
+        detail={"status": idea.status, "fields": changed},
         request=request,
     )
     await session.commit()

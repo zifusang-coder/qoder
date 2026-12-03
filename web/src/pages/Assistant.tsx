@@ -6,22 +6,24 @@ import {
   agentStatusLabel,
   artifactLabel,
   artifactLink,
+  batchDeleteSummary,
   budgetPercent,
   canCancelRun,
   canCreateRun,
   canDecideApproval,
   canDeleteRun,
   canRetryRun,
+  deletableRunIds,
   firstLine,
   formatElapsed,
   groupSteps,
-  isRunTerminal,
   stepKindLabel,
   stepStatusLabel,
   usageTokens,
   type AgentRun,
   type AgentRunDetail,
   type Artifact,
+  type BatchDeleteResult,
 } from "../agent";
 import {
   EXECUTION_ROLES,
@@ -70,6 +72,9 @@ export default function Assistant() {
   const [goal, setGoal] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [confirmBatch, setConfirmBatch] = useState(false);
+  const [batchMessage, setBatchMessage] = useState("");
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
   const [tab, setTab] = useState<"single" | "team">("single");
@@ -82,6 +87,11 @@ export default function Assistant() {
     queryKey: ["agent-runs"],
     queryFn: () => api<AgentRun[]>("/agent/runs?limit=50"),
   });
+
+  const selectableIds = deletableRunIds(runs.data ?? [], me);
+  const checkedIds = selectedIds.filter((id) => selectableIds.includes(id));
+  const allChecked =
+    selectableIds.length > 0 && checkedIds.length === selectableIds.length;
 
   const activeId = selected ?? runs.data?.[0]?.id ?? null;
   const detail = useQuery({
@@ -111,6 +121,14 @@ export default function Assistant() {
     void queryClient.invalidateQueries({ queryKey: ["agent-runs"] });
     void queryClient.invalidateQueries({ queryKey: ["agent-run", activeId] });
   };
+
+  const toggleSelected = (id: string) =>
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+
+  const toggleAllSelected = () =>
+    setSelectedIds(allChecked ? [] : selectableIds);
 
   const createRun = useMutation({
     mutationFn: () =>
@@ -158,6 +176,30 @@ export default function Assistant() {
       void queryClient.invalidateQueries({ queryKey: ["agent-runs"] });
     },
     onError: (err) => setError(errorText(err)),
+  });
+
+  const batchDelete = useMutation({
+    mutationFn: (ids: string[]) =>
+      api<BatchDeleteResult>("/agent/runs/batch-delete", {
+        method: "POST",
+        body: JSON.stringify({ ids }),
+      }),
+    onSuccess: (result) => {
+      setConfirmBatch(false);
+      setSelectedIds((prev) =>
+        prev.filter((id) => !result.deleted.includes(id)),
+      );
+      setBatchMessage(batchDeleteSummary(result));
+      if (activeId && result.deleted.includes(activeId)) setSelected(null);
+      queryClient.setQueryData<AgentRun[]>(["agent-runs"], (items) =>
+        items?.filter((item) => !result.deleted.includes(item.id)),
+      );
+      for (const id of result.deleted) {
+        queryClient.removeQueries({ queryKey: ["agent-run", id] });
+      }
+      void queryClient.invalidateQueries({ queryKey: ["agent-runs"] });
+    },
+    onError: (err) => setBatchMessage(errorText(err)),
   });
 
   const decide = useMutation({
@@ -357,6 +399,52 @@ export default function Assistant() {
 
       <div className="grid gap-6 lg:grid-cols-[320px_1fr]">
         <aside className="card divide-y divide-line">
+          {selectableIds.length > 0 && (
+            <div className="space-y-2 p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="flex items-center gap-2 text-xs text-ink-500">
+                  <input
+                    type="checkbox"
+                    checked={allChecked}
+                    onChange={toggleAllSelected}
+                  />
+                  全选可删除（{selectableIds.length}）
+                </label>
+                {confirmBatch && checkedIds.length > 0 ? (
+                  <span className="flex flex-wrap items-center gap-2 text-xs text-coral-600">
+                    删除 {checkedIds.length} 条运行记录？
+                    <button
+                      type="button"
+                      className="rounded bg-coral-600 px-2 py-1 text-xs font-medium text-white hover:bg-coral-700 disabled:opacity-50"
+                      disabled={batchDelete.isPending}
+                      onClick={() => batchDelete.mutate(checkedIds)}
+                    >
+                      {batchDelete.isPending ? "删除中…" : "确认删除"}
+                    </button>
+                    <button
+                      type="button"
+                      className="rounded px-2 py-1 text-xs text-ink-500 hover:text-ink-900"
+                      onClick={() => setConfirmBatch(false)}
+                    >
+                      取消
+                    </button>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="rounded border border-coral-100 px-2 py-1 text-xs text-coral-600 hover:border-coral-600 disabled:opacity-50"
+                    disabled={checkedIds.length === 0}
+                    onClick={() => setConfirmBatch(true)}
+                  >
+                    批量删除
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+          {batchMessage && (
+            <p className="p-3 text-xs text-ink-500">{batchMessage}</p>
+          )}
           {runs.isLoading && <p className="p-4 text-sm text-ink-500">加载中…</p>}
           {runs.data?.length === 0 && (
             <div className="p-4">
@@ -366,38 +454,54 @@ export default function Assistant() {
               />
             </div>
           )}
-          {runs.data?.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() =>
-                item.mode === "team"
-                  ? navigate(`/assistant/teams/${item.id}`)
-                  : setSelected(item.id)
-              }
-              className={`block w-full p-3 text-left ${
-                item.id === activeId ? "bg-brand-50" : ""
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="flex items-center gap-1">
-                  <span className="badge bg-brand-100 text-brand-700">
-                    {agentStatusLabel(item.status)}
-                  </span>
-                  {item.mode === "team" && (
-                    <span className="badge bg-line text-ink-500">协作团队</span>
+          {runs.data?.map((item) => {
+            const selectable = selectableIds.includes(item.id);
+            return (
+              <div
+                key={item.id}
+                className={`flex items-start gap-2 p-3 ${
+                  item.id === activeId ? "bg-brand-50" : ""
+                }`}
+              >
+                {selectable && (
+                  <input
+                    type="checkbox"
+                    className="mt-1"
+                    aria-label="选择该运行"
+                    checked={checkedIds.includes(item.id)}
+                    onChange={() => toggleSelected(item.id)}
+                  />
+                )}
+                <button
+                  type="button"
+                  onClick={() =>
+                    item.mode === "team"
+                      ? navigate(`/assistant/teams/${item.id}`)
+                      : setSelected(item.id)
+                  }
+                  className="block w-full text-left"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1">
+                      <span className="badge bg-brand-100 text-brand-700">
+                        {agentStatusLabel(item.status)}
+                      </span>
+                      {item.mode === "team" && (
+                        <span className="badge bg-line text-ink-500">协作团队</span>
+                      )}
+                    </span>
+                    <span className="text-xs text-ink-500">
+                      {formatElapsed(item.started_at, item.finished_at)}
+                    </span>
+                  </div>
+                  <p className="mt-1 line-clamp-2 text-sm">{firstLine(item.goal)}</p>
+                  {item.pending_approval && (
+                    <p className="mt-1 text-xs text-coral-600">等待审批</p>
                   )}
-                </span>
-                <span className="text-xs text-ink-500">
-                  {formatElapsed(item.started_at, item.finished_at)}
-                </span>
+                </button>
               </div>
-              <p className="mt-1 line-clamp-2 text-sm">{firstLine(item.goal)}</p>
-              {item.pending_approval && (
-                <p className="mt-1 text-xs text-coral-600">等待审批</p>
-              )}
-            </button>
-          ))}
+            );
+          })}
         </aside>
 
         <section className="space-y-4">

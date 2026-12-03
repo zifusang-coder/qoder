@@ -213,6 +213,41 @@ export function canDeleteRun(
   );
 }
 
+/** 可批量勾选的运行：与单条删除同一规则。 */
+export function deletableRunIds(
+  runs: Pick<AgentRun, "id" | "status" | "user_id">[],
+  viewer: Pick<Me, "id" | "role"> | null,
+): string[] {
+  if (!viewer) return [];
+  return runs.filter((run) => canDeleteRun(run, viewer)).map((run) => run.id);
+}
+
+export interface BatchDeleteResult {
+  deleted: string[];
+  failed: { id: string; reason: string }[];
+}
+
+export const BATCH_DELETE_FAILURE_LABELS: Record<string, string> = {
+  forbidden: "无权限",
+  agent_run_active: "运行尚未结束",
+  not_found: "不存在",
+};
+
+/** 批量删除结果的一行提示，合并相同失败原因。 */
+export function batchDeleteSummary(result: BatchDeleteResult): string {
+  if (result.failed.length === 0) {
+    return `已删除 ${result.deleted.length} 条`;
+  }
+  const reasons = Array.from(
+    new Set(
+      result.failed.map(
+        (item) => BATCH_DELETE_FAILURE_LABELS[item.reason] ?? item.reason,
+      ),
+    ),
+  );
+  return `已删除 ${result.deleted.length} 条，${result.failed.length} 条未删除（${reasons.join("、")}）`;
+}
+
 export function usageTokens(
   usage: Partial<Record<"prompt_tokens" | "completion_tokens" | "steps", number>>,
 ): number {

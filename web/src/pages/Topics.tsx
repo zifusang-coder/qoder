@@ -8,6 +8,7 @@ import {
   matchesWatch,
   topicStatusLabel,
   trendPlatformLabel,
+  type TopicIdea,
   type TopicList,
   type TrendList,
   type TrendWatch,
@@ -22,6 +23,14 @@ import {
 import { errorText } from "../types";
 
 const WATCH_PLATFORM_OPTIONS = ["", "weibo", "zhihu", "toutiao"] as const;
+const TOPIC_STATUS_OPTIONS = ["suggested", "selected", "archived"] as const;
+
+interface TopicDraft {
+  id: string;
+  title: string;
+  angle: string;
+  status: string;
+}
 
 function formatHeat(heat: number): string {
   return Math.round(heat).toLocaleString("zh-CN");
@@ -53,6 +62,8 @@ export default function Topics() {
   const [watchMessage, setWatchMessage] = useState("");
   const [topicMessage, setTopicMessage] = useState("");
   const [deletingId, setDeletingId] = useState("");
+  const [editing, setEditing] = useState<TopicDraft | null>(null);
+  const [confirmTopicDeleteId, setConfirmTopicDeleteId] = useState("");
 
   const trends = useQuery({
     queryKey: ["trends"],
@@ -117,6 +128,34 @@ export default function Topics() {
     onError: (err) => setTopicMessage(errorText(err)),
   });
 
+  const updateTopic = useMutation({
+    mutationFn: (draft: TopicDraft) =>
+      api<TopicIdea>(`/topics/${draft.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          title: draft.title,
+          angle: draft.angle,
+          status: draft.status,
+        }),
+      }),
+    onSuccess: () => {
+      setEditing(null);
+      setTopicMessage("");
+      qc.invalidateQueries({ queryKey: ["topics"] });
+    },
+    onError: (err) => setTopicMessage(errorText(err)),
+  });
+
+  const deleteTopic = useMutation({
+    mutationFn: (id: string) => api<void>(`/topics/${id}`, { method: "DELETE" }),
+    onSuccess: () => {
+      setConfirmTopicDeleteId("");
+      setTopicMessage("");
+      qc.invalidateQueries({ queryKey: ["topics"] });
+    },
+    onError: (err) => setTopicMessage(errorText(err)),
+  });
+
   const trendItems = trends.data?.items ?? [];
   const watchItems = watches.data?.items ?? [];
   const topicItems = topics.data?.items ?? [];
@@ -132,6 +171,18 @@ export default function Topics() {
       return;
     }
     addWatch.mutate({ keyword: trimmed, platform, min_heat: 0 });
+  }
+
+  function submitTopicEdit(event: FormEvent) {
+    event.preventDefault();
+    if (!editing) return;
+    const title = editing.title.trim();
+    if (!title) {
+      setTopicMessage("请填写标题");
+      return;
+    }
+    setTopicMessage("");
+    updateTopic.mutate({ ...editing, title });
   }
 
   return (
@@ -363,58 +414,173 @@ export default function Topics() {
           />
         )}
         <ul className="space-y-2">
-          {topicItems.map((topic) => (
-            <li
-              key={topic.id}
-              className="rounded border border-line bg-white p-3 text-sm"
-            >
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium">{topic.title}</span>
-                    <span
-                      className={`badge ${topicStatusClass(topic.status)}`}
-                    >
-                      {topicStatusLabel(topic.status)}
-                    </span>
-                  </div>
-                  {topic.angle && (
-                    <p className="mt-1 text-sm text-ink-500">{topic.angle}</p>
-                  )}
-                  <p className="mt-1 text-xs text-ink-500">
-                    {formatTime(topic.created_at)}
-                    {topic.project_id ? " · 已建项目" : ""}
-                  </p>
-                </div>
-                {topic.project_id ? (
-                  <Link
-                    className="btn-secondary"
-                    to={`/projects/${topic.project_id}`}
-                  >
-                    查看项目
-                  </Link>
+          {topicItems.map((topic) => {
+            const draft = editing?.id === topic.id ? editing : null;
+            return (
+              <li
+                key={topic.id}
+                className="rounded border border-line bg-white p-3 text-sm"
+              >
+                {draft ? (
+                  <form className="space-y-2" onSubmit={submitTopicEdit}>
+                    <label className="block space-y-1 text-xs text-ink-500">
+                      <span>标题</span>
+                      <input
+                        className="input text-ink-900"
+                        maxLength={300}
+                        value={draft.title}
+                        onChange={(event) =>
+                          setEditing({ ...draft, title: event.target.value })
+                        }
+                      />
+                    </label>
+                    <label className="block space-y-1 text-xs text-ink-500">
+                      <span>角度</span>
+                      <textarea
+                        className="input min-h-16 text-ink-900"
+                        value={draft.angle}
+                        onChange={(event) =>
+                          setEditing({ ...draft, angle: event.target.value })
+                        }
+                      />
+                    </label>
+                    <label className="block space-y-1 text-xs text-ink-500">
+                      <span>状态</span>
+                      <select
+                        className="input text-ink-900"
+                        value={draft.status}
+                        onChange={(event) =>
+                          setEditing({ ...draft, status: event.target.value })
+                        }
+                      >
+                        {TOPIC_STATUS_OPTIONS.map((status) => (
+                          <option key={status} value={status}>
+                            {topicStatusLabel(status)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        className="btn-primary"
+                        disabled={updateTopic.isPending}
+                      >
+                        {updateTopic.isPending ? "保存中…" : "保存"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => {
+                          setEditing(null);
+                          setTopicMessage("");
+                        }}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </form>
                 ) : (
-                  canWrite && (
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      disabled={
-                        promote.isPending && promote.variables === topic.id
-                      }
-                      onClick={() => {
-                        setTopicMessage("");
-                        promote.mutate(topic.id);
-                      }}
-                    >
-                      {promote.isPending && promote.variables === topic.id
-                        ? "生成中…"
-                        : "生成项目草稿"}
-                    </button>
-                  )
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium">{topic.title}</span>
+                        <span
+                          className={`badge ${topicStatusClass(topic.status)}`}
+                        >
+                          {topicStatusLabel(topic.status)}
+                        </span>
+                      </div>
+                      {topic.angle && (
+                        <p className="mt-1 text-sm text-ink-500">{topic.angle}</p>
+                      )}
+                      <p className="mt-1 text-xs text-ink-500">
+                        {formatTime(topic.created_at)}
+                        {topic.project_id ? " · 已建项目" : ""}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {topic.project_id ? (
+                        <Link
+                          className="btn-secondary"
+                          to={`/projects/${topic.project_id}`}
+                        >
+                          查看项目
+                        </Link>
+                      ) : (
+                        canWrite && (
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            disabled={
+                              promote.isPending && promote.variables === topic.id
+                            }
+                            onClick={() => {
+                              setTopicMessage("");
+                              promote.mutate(topic.id);
+                            }}
+                          >
+                            {promote.isPending && promote.variables === topic.id
+                              ? "生成中…"
+                              : "生成项目草稿"}
+                          </button>
+                        )
+                      )}
+                      {canWrite && (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          onClick={() => {
+                            setTopicMessage("");
+                            setConfirmTopicDeleteId("");
+                            setEditing({
+                              id: topic.id,
+                              title: topic.title,
+                              angle: topic.angle,
+                              status: topic.status,
+                            });
+                          }}
+                        >
+                          编辑
+                        </button>
+                      )}
+                      {canWrite &&
+                        (confirmTopicDeleteId === topic.id ? (
+                          <span className="flex flex-wrap items-center gap-2 rounded border border-coral-100 px-2 py-1 text-xs text-coral-600">
+                            删除选题不影响已建项目
+                            <button
+                              type="button"
+                              className="rounded bg-coral-600 px-2 py-1 font-medium text-white hover:bg-coral-700 disabled:opacity-50"
+                              disabled={deleteTopic.isPending}
+                              onClick={() => deleteTopic.mutate(topic.id)}
+                            >
+                              {deleteTopic.isPending ? "删除中…" : "确认删除"}
+                            </button>
+                            <button
+                              type="button"
+                              className="rounded px-2 py-1 text-ink-500 hover:text-ink-900"
+                              onClick={() => setConfirmTopicDeleteId("")}
+                            >
+                              取消
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="rounded border border-coral-100 px-2 py-1 text-xs text-coral-600 hover:border-coral-600"
+                            onClick={() => {
+                              setTopicMessage("");
+                              setConfirmTopicDeleteId(topic.id);
+                            }}
+                          >
+                            删除
+                          </button>
+                        ))}
+                    </div>
+                  </div>
                 )}
-              </div>
-            </li>
-          ))}
+              </li>
+            );
+          })}
         </ul>
       </section>
     </div>

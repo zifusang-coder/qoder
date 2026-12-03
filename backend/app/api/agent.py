@@ -138,6 +138,22 @@ class RunDetailOut(RunOut):
     steps: list[StepOut]
 
 
+class BatchDeleteRunsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ids: list[uuid.UUID] = Field(min_length=1, max_length=100)
+
+
+class BatchDeleteFailure(BaseModel):
+    id: str
+    reason: str
+
+
+class BatchDeleteRunsOut(BaseModel):
+    deleted: list[str]
+    failed: list[BatchDeleteFailure]
+
+
 class DecideIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1178,6 +1194,61 @@ async def cancel_run(
         resource_id=str(run.id),
     )
     return _run_out(run)
+
+
+@router.post("/runs/batch-delete", response_model=BatchDeleteRunsOut)
+async def batch_delete_runs(
+    payload: BatchDeleteRunsIn,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> BatchDeleteRunsOut:
+    ids = list(dict.fromkeys(payload.ids))
+    rows = (
+        await session.execute(
+            select(AgentRun).where(
+                AgentRun.id.in_(ids), AgentRun.tenant_id == user.tenant_id
+            )
+        )
+    ).scalars().all()
+    by_id = {run.id: run for run in rows}
+    is_admin = user.role in {"admin", "owner"}
+    deleted: list[tuple[str, dict[str, Any]]] = []
+    failed: list[BatchDeleteFailure] = []
+    for run_id in ids:
+        run = by_id.get(run_id)
+        if run is None:
+            failed.append(BatchDeleteFailure(id=str(run_id), reason="not_found"))
+            continue
+        if user.id != run.user_id and not is_admin:
+            failed.append(BatchDeleteFailure(id=str(run_id), reason="forbidden"))
+            continue
+        if run.status not in TERMINAL_STATUSES:
+            failed.append(
+                BatchDeleteFailure(id=str(run_id), reason="agent_run_active")
+            )
+            continue
+        deleted.append(
+            (
+                str(run_id),
+                {"goal": run.goal[:200], "status": run.status, "mode": run.mode},
+            )
+        )
+        await session.delete(run)
+    await session.flush()
+    for run_id, detail in deleted:
+        await record_best_effort(
+            session,
+            tenant_id=user.tenant_id,
+            action="agent.run.delete",
+            actor=user,
+            resource_type="agent_run",
+            resource_id=run_id,
+            detail=detail,
+        )
+    await session.commit()
+    return BatchDeleteRunsOut(
+        deleted=[run_id for run_id, _ in deleted], failed=failed
+    )
 
 
 @router.delete("/runs/{run_id}", status_code=204)

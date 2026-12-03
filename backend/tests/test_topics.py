@@ -175,6 +175,39 @@ async def test_create_topic_rejects_cross_tenant_profile(
     assert response.json()["code"] == "not_found"
 
 
+async def test_patch_topic_title_and_validation(auth_client, auth_headers):
+    created = await auth_client.post(
+        "/api/topics",
+        json={"title": "原标题", "angle": "原角度"},
+        headers=auth_headers,
+    )
+    assert created.status_code == 201, created.text
+    topic_id = created.json()["id"]
+
+    patched = await auth_client.patch(
+        f"/api/topics/{topic_id}",
+        json={"title": "  新标题  ", "angle": " 新角度 ", "status": "archived"},
+        headers=auth_headers,
+    )
+    assert patched.status_code == 200, patched.text
+    body = patched.json()
+    assert body["title"] == "新标题"
+    assert body["angle"] == "新角度"
+    assert body["status"] == "archived"
+
+    blank = await auth_client.patch(
+        f"/api/topics/{topic_id}", json={"title": "   "}, headers=auth_headers
+    )
+    assert blank.status_code == 422, blank.text
+
+    too_long = await auth_client.patch(
+        f"/api/topics/{topic_id}",
+        json={"title": "长" * 301},
+        headers=auth_headers,
+    )
+    assert too_long.status_code == 422, too_long.text
+
+
 async def test_cross_tenant_topic_mutation_returns_404(
     auth_client, auth_headers, db_session
 ):

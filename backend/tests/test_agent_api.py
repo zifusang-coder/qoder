@@ -1762,6 +1762,96 @@ async def test_delete_run_requires_creator_or_admin(api, db_session):
     assert not await _row_exists(db_session, AgentRun, run.id)
 
 
+async def test_batch_delete_runs_reports_partial_failures(api, db_session):
+    http, state = api
+    owner = await make_user(db_session, role="editor")
+    peer = await make_user(db_session, role="editor")
+    foreign = await make_user(
+        db_session, role="editor", tenant_id=OTHER_TENANT
+    )
+    state["user"] = owner
+    own, _ = await _make_terminal_run(db_session, creator=owner)
+    peer_run, _ = await _make_terminal_run(db_session, creator=peer)
+    foreign_run, _ = await _make_terminal_run(db_session, creator=foreign)
+    active = AgentRun(
+        tenant_id=owner.tenant_id,
+        user_id=owner.id,
+        goal="进行中任务",
+        status="running",
+        budget={},
+        policy={},
+    )
+    db_session.add(active)
+    await db_session.commit()
+    missing = uuid.uuid4()
+
+    resp = await http.post(
+        "/api/agent/runs/batch-delete",
+        json={
+            "ids": [
+                str(own.id),
+                str(peer_run.id),
+                str(active.id),
+                str(foreign_run.id),
+                str(missing),
+            ]
+        },
+    )
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["deleted"] == [str(own.id)]
+    failed = {item["id"]: item["reason"] for item in body["failed"]}
+    assert failed[str(peer_run.id)] == "forbidden"
+    assert failed[str(active.id)] == "agent_run_active"
+    assert failed[str(foreign_run.id)] == "not_found"
+    assert failed[str(missing)] == "not_found"
+    assert not await _row_exists(db_session, AgentRun, own.id)
+    assert await _row_exists(db_session, AgentRun, peer_run.id)
+    audits = (
+        await db_session.execute(
+            select(AuditLog).where(AuditLog.action == "agent.run.delete")
+        )
+    ).scalars().all()
+    assert [audit.resource_id for audit in audits] == [str(own.id)]
+
+
+async def test_batch_delete_admin_removes_others_terminal_runs(api, db_session):
+    http, state = api
+    peer = await make_user(db_session, role="editor")
+    peer_run, _ = await _make_terminal_run(db_session, creator=peer)
+    state["user"] = await make_user(db_session, role="admin")
+
+    resp = await http.post(
+        "/api/agent/runs/batch-delete",
+        json={"ids": [str(peer_run.id), str(peer_run.id)]},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["deleted"] == [str(peer_run.id)]
+    assert resp.json()["failed"] == []
+    assert not await _row_exists(db_session, AgentRun, peer_run.id)
+
+
+async def test_batch_delete_requires_editor_and_limits_size(api, db_session):
+    http, state = api
+    state["user"] = await make_user(db_session, role="viewer")
+    denied = await http.post(
+        "/api/agent/runs/batch-delete", json={"ids": [str(uuid.uuid4())]}
+    )
+    assert denied.status_code == 403
+
+    state["user"] = await make_user(db_session, role="editor")
+    empty = await http.post("/api/agent/runs/batch-delete", json={"ids": []})
+    assert empty.status_code == 422, empty.text
+
+    oversized = await http.post(
+        "/api/agent/runs/batch-delete",
+        json={"ids": [str(uuid.uuid4()) for _ in range(101)]},
+    )
+    assert oversized.status_code == 422, oversized.text
+
+
 async def test_viewer_cannot_delete_run(api, db_session):
     http, state = api
     creator = await make_user(db_session, role="editor")
