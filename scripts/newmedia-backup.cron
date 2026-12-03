@@ -1,0 +1,8 @@
+# /etc/cron.d/newmedia-backup —— 安装到宿主机并由 root 运行
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# 以下时间按 UTC 主机编排，等价 Asia/Shanghai：
+#   19:40 UTC = 次日 03:40 CST；周六 20:30 UTC = 周日 04:30 CST
+# 若主机时区已是 Asia/Shanghai，改用：40 3 * * * 与 30 4 * * 0
+40 19 * * * root /opt/newmedia/scripts/backup.sh db >> /var/log/newmedia-backup.log 2>&1
+30 20 * * 6 root /opt/newmedia/scripts/backup.sh outputs >> /var/log/newmedia-backup.log 2>&1

@@ -16,6 +16,9 @@ x-app-env: &app-env
   OUTPUTS_DIR: /data/outputs
   METRICS_TOKEN: ${METRICS_TOKEN:-}
   ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+  # 备份新鲜度检查：worker 定时读取 /backups/last-status.json
+  BACKUP_CHECK_ENABLED: ${BACKUP_CHECK_ENABLED:-true}
+  BACKUP_STATUS_PATH: /backups/last-status.json
   # 热榜抓取可选项：官方源 Cookie 与聚合源（如 RSSHub）接入
   TRENDS_WEIBO_COOKIE: ${TRENDS_WEIBO_COOKIE:-}
   TRENDS_ZHIHU_COOKIE: ${TRENDS_ZHIHU_COOKIE:-}
@@ -73,6 +76,8 @@ services:
     environment: *app-env
     volumes:
       - outputs:/data/outputs
+      # 备份脚本写在宿主机 backups/，容器只读挂载用于新鲜度检查
+      - ./backups:/backups:ro
     ports:
       # 只绑回环：对外入口统一走 web 反代；8010 供本机抓取 /metrics
       - "127.0.0.1:8010:8000"
@@ -100,6 +105,8 @@ services:
     environment: *app-env
     volumes:
       - outputs:/data/outputs
+      # 备份脚本写在宿主机 backups/，容器只读挂载用于新鲜度检查
+      - ./backups:/backups:ro
     depends_on:
       db:
         condition: service_healthy
