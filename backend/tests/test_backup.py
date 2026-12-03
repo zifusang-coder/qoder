@@ -75,3 +75,10 @@ def test_reads_file(tmp_path: Path):
     path.write_text(_status(), encoding="utf-8")
     health = read_backup_health(path, now=NOW, max_age_hours=26)
     assert health.ok is True
+
+
+def test_unreadable_file(tmp_path: Path):
+    path = tmp_path / "last-status.json"
+    path.write_bytes(b"\xff\xfe\x00")
+    health = read_backup_health(path, now=NOW, max_age_hours=26)
+    assert health == BackupHealth(ok=False, reason="unreadable")

@@ -25,8 +25,7 @@ def _parse_timestamp(value: object) -> datetime | None:
     if not isinstance(value, str) or not value.strip():
         return None
     try:
-        # 保留 Z 后缀归一化：不依赖 fromisoformat 的版本差异
-        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))  # noqa: FURB162
+        parsed = datetime.fromisoformat(value.strip())
     except ValueError:
         return None
     if parsed.tzinfo is None:
@@ -41,7 +40,7 @@ def evaluate_backup_status(
         return BackupHealth(ok=False, reason="missing")
     try:
         payload = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
+    except json.JSONDecodeError:
         return BackupHealth(ok=False, reason="invalid")
     if not isinstance(payload, dict):
         return BackupHealth(ok=False, reason="invalid")
@@ -61,9 +60,9 @@ def read_backup_health(
     path: Path, *, now: datetime, max_age_hours: int
 ) -> BackupHealth:
     try:
-        raw = Path(path).read_text(encoding="utf-8")
+        raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return BackupHealth(ok=False, reason="missing")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return BackupHealth(ok=False, reason="unreadable")
     return evaluate_backup_status(raw, now=now, max_age_hours=max_age_hours)
