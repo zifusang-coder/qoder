@@ -5,6 +5,7 @@ import {
   groupThreads,
   nextStatuses,
   unresolvedCount,
+  type AnchorStatus,
   type CommentItem,
   type CommentList,
 } from "../review";
@@ -24,6 +25,13 @@ interface Props {
 const STATUS_ACTION_LABELS: Record<string, string> = {
   in_review: "提交审稿",
   approved: "标记通过",
+};
+
+const ANCHOR_STATUS_LABELS: Record<AnchorStatus, string> = {
+  exact: "精确",
+  shifted: "已偏移",
+  moved: "已移动",
+  lost: "无法定位",
 };
 
 export default function ReviewWorkspace({ content, canWrite }: Props) {
@@ -227,6 +235,12 @@ export default function ReviewWorkspace({ content, canWrite }: Props) {
         )}
       </div>
 
+      {(resolve.isError || remove.isError) && (
+        <p className="text-sm text-coral-600">
+          操作失败：{errorText(resolve.isError ? resolve.error : remove.error)}
+        </p>
+      )}
+
       <div className="space-y-2">
         {threads
           .filter(
@@ -293,8 +307,10 @@ function CommentRow({
       <button type="button" className="text-left" onClick={onSelect}>
         <p className="text-xs text-ink-500">
           {item.author_name}
-          {item.is_guest ? " · 访客" : ""} · v{item.version} ·{" "}
-          {item.anchor_status === "lost" ? "已失效定位" : `锚点 ${item.anchor_status}`}
+          {item.is_guest && (
+            <span className="badge ml-1 bg-line text-ink-500">访客</span>
+          )}{" "}
+          · v{item.version} · 锚点 {ANCHOR_STATUS_LABELS[item.anchor_status]}
           {item.resolved_at ? " · 已解决" : ""}
         </p>
         <p className="mt-1 whitespace-pre-wrap text-sm text-ink-700">{item.body}</p>

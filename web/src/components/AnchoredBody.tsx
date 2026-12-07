@@ -1,4 +1,4 @@
-import { useMemo, useRef } from "react";
+import { useMemo, useRef, type KeyboardEvent } from "react";
 import { locateAnchor, type CommentItem } from "../review";
 
 interface Props {
@@ -50,6 +50,13 @@ export default function AnchoredBody({
     return parts;
   }, [body, comments]);
 
+  const handleKeyDown = (event: KeyboardEvent<HTMLElement>, id: string) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      onSelect(id);
+    }
+  };
+
   return (
     <div
       ref={ref}
@@ -60,7 +67,10 @@ export default function AnchoredBody({
         segment.id ? (
           <mark
             key={`${segment.id}-${index}`}
+            role="button"
+            tabIndex={0}
             onClick={() => onSelect(segment.id)}
+            onKeyDown={(event) => handleKeyDown(event, segment.id)}
             className={
               selectedId === segment.id
                 ? "cursor-pointer rounded bg-brand-200 px-0.5"
