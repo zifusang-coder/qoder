@@ -37,6 +37,7 @@ from app.services.media import (
     retry_media_job,
 )
 from app.services.repurpose import repurpose_content
+from app.services.review import unresolved_counts
 from app.skills.manifest import ManifestError
 from app.skills.registry import SkillRegistry, get_registry
 from app.skills.runner import ScriptError
@@ -104,6 +105,7 @@ class ContentOut(BaseModel):
     title: str
     current_version: int
     status: str
+    unresolved_comments: int = 0
 
 
 class VersionIn(BaseModel):
@@ -222,10 +224,11 @@ def _project_out(p: Project) -> ProjectOut:
     )
 
 
-def _content_out(c: Content) -> ContentOut:
+def _content_out(c: Content, unresolved_comments: int = 0) -> ContentOut:
     return ContentOut(
         id=str(c.id), project_id=str(c.project_id), platform=c.platform, kind=c.kind,
         title=c.title, current_version=c.current_version, status=c.status,
+        unresolved_comments=unresolved_comments,
     )
 
 
@@ -446,7 +449,10 @@ async def list_contents(
             .order_by(Content.created_at)
         )
     ).scalars().all()
-    return [_content_out(c) for c in rows]
+    counts = await unresolved_counts(
+        session, user.tenant_id, [row.id for row in rows]
+    )
+    return [_content_out(c, counts.get(c.id, 0)) for c in rows]
 
 
 @router.post("/projects/{project_id}/contents", response_model=ContentOut, status_code=201)

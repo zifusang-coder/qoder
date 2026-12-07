@@ -25,6 +25,7 @@ from app.api import (
     projects,
     public_api,
     publish,
+    review,
     skills,
     tenants,
     topics,
@@ -105,6 +106,8 @@ app.include_router(api_keys.router, prefix="/api")
 app.include_router(calendar.router, prefix="/api")
 app.include_router(profiles.router, prefix="/api")
 app.include_router(projects.router, prefix="/api")
+app.include_router(review.router, prefix="/api")
+app.include_router(review.public_router, prefix="/api")
 app.include_router(topics.trends_router, prefix="/api")
 app.include_router(topics.router, prefix="/api")
 app.include_router(wechat_themes.router, prefix="/api")
