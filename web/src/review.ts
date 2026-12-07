@@ -164,6 +164,16 @@ export function nextStatuses(status: string): string[] {
   return STATUS_FLOW[status] ?? [];
 }
 
+const STATUS_ACTION_LABELS: Record<string, string> = {
+  in_review: "提交审稿",
+  approved: "标记通过",
+};
+
+export function statusActionLabel(from: string, to: string): string {
+  if (from === "approved" && to === "in_review") return "退回";
+  return STATUS_ACTION_LABELS[to] ?? to;
+}
+
 export interface DiffRow {
   kind: "equal" | "insert" | "delete";
   text: string;

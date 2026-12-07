@@ -5,6 +5,7 @@ import {
   groupThreads,
   locateAnchor,
   nextStatuses,
+  statusActionLabel,
   unresolvedCount,
   type Anchor,
   type CommentItem,
@@ -114,6 +115,17 @@ describe("nextStatuses", () => {
     expect(nextStatuses("in_review")).toEqual(["approved"]);
     expect(nextStatuses("approved")).toEqual(["in_review"]);
     expect(nextStatuses("published")).toEqual([]);
+  });
+});
+
+describe("statusActionLabel", () => {
+  it("labels the approved to in_review transition as 退回", () => {
+    expect(statusActionLabel("approved", "in_review")).toBe("退回");
+  });
+
+  it("labels the forward transitions by their target", () => {
+    expect(statusActionLabel("draft", "in_review")).toBe("提交审稿");
+    expect(statusActionLabel("in_review", "approved")).toBe("标记通过");
   });
 });
 

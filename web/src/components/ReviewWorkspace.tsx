@@ -4,6 +4,7 @@ import { api } from "../client";
 import {
   groupThreads,
   nextStatuses,
+  statusActionLabel,
   unresolvedCount,
   type AnchorStatus,
   type CommentItem,
@@ -23,11 +24,6 @@ interface Props {
   content: Content;
   canWrite: boolean;
 }
-
-const STATUS_ACTION_LABELS: Record<string, string> = {
-  in_review: "提交审稿",
-  approved: "标记通过",
-};
 
 const ANCHOR_STATUS_LABELS: Record<AnchorStatus, string> = {
   exact: "精确",
@@ -142,7 +138,7 @@ export default function ReviewWorkspace({ content, canWrite }: Props) {
               onClick={() => transition.mutate(status)}
               title={!canWrite ? "只读成员不能修改审稿状态" : undefined}
             >
-              {STATUS_ACTION_LABELS[status] ?? status}
+              {statusActionLabel(content.status, status)}
             </button>
           ))}
         </div>
@@ -315,7 +311,10 @@ function CommentRow({
           {item.is_guest && (
             <span className="badge ml-1 bg-line text-ink-500">访客</span>
           )}{" "}
-          · v{item.version} · 锚点 {ANCHOR_STATUS_LABELS[item.anchor_status]}
+          · v{item.version}
+          {item.anchor
+            ? ` · 锚点 ${ANCHOR_STATUS_LABELS[item.anchor_status]}`
+            : ""}
           {item.resolved_at ? " · 已解决" : ""}
         </p>
         <p className="mt-1 whitespace-pre-wrap text-sm text-ink-700">{item.body}</p>
