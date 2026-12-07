@@ -1,8 +1,8 @@
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,11 +10,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_session
 from app.errors import AppError
 from app.models.project import ContentVersion
-from app.models.review import ContentComment
+from app.models.review import ContentComment, ReviewShare
 from app.models.user import User
 from app.permissions import editor_access, has_role, viewer_access
+from app.services.audit import record
 from app.services.review import (
+    SHARE_EXPIRY_DAYS,
+    SHARE_SCOPES,
     build_anchor,
+    build_share_token,
     line_diff,
     load_owned_content,
     locate_anchor,
@@ -276,3 +280,167 @@ async def version_diff(
     old = await _version_body(session, content.id, a)
     new = await _version_body(session, content.id, b)
     return VersionDiffOut(a=a, b=b, segments=line_diff(old, new))
+
+
+ShareScope = Literal["view", "comment"]
+
+
+class ShareIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    scope: ShareScope = "view"
+    expires_in_days: Literal[1, 7, 30] = 7
+
+
+class ShareOut(BaseModel):
+    id: str
+    token: str
+    path: str
+    scope: str
+    expires_at: datetime
+    revoked_at: datetime | None
+    last_used_at: datetime | None
+    use_count: int
+    expired: bool
+
+
+class ShareList(BaseModel):
+    items: list[ShareOut]
+
+
+def _share_out(row: ReviewShare) -> ShareOut:
+    # iat 取自创建时间，保证同一分享每次列举都签发同样的 token
+    token = build_share_token(
+        jti=row.token_jti,
+        content_id=str(row.content_id),
+        tenant_id=row.tenant_id,
+        scope=row.scope,
+        expires_at=row.expires_at,
+        now=row.created_at,
+    )
+    expired = row.revoked_at is not None or row.expires_at <= datetime.now(UTC)
+    return ShareOut(
+        id=str(row.id),
+        token=token,
+        path=f"/review/{token}",
+        scope=row.scope,
+        expires_at=row.expires_at,
+        revoked_at=row.revoked_at,
+        last_used_at=row.last_used_at,
+        use_count=row.use_count,
+        expired=expired,
+    )
+
+
+async def _owned_share(
+    session: AsyncSession, share_id: str, user: User
+) -> ReviewShare:
+    try:
+        parsed = uuid.UUID(share_id)
+    except (ValueError, TypeError):
+        raise AppError("review_share_not_found", "审稿链接不存在", 404) from None
+    row = (
+        await session.execute(
+            select(ReviewShare).where(
+                ReviewShare.id == parsed,
+                ReviewShare.tenant_id == user.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise AppError("review_share_not_found", "审稿链接不存在", 404)
+    return row
+
+
+@router.post(
+    "/contents/{content_id}/review-shares",
+    response_model=ShareOut,
+    status_code=201,
+)
+async def create_share(
+    content_id: str,
+    payload: ShareIn,
+    request: Request,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> ShareOut:
+    content = await load_owned_content(session, content_id, user)
+    if (
+        payload.scope not in SHARE_SCOPES
+        or payload.expires_in_days not in SHARE_EXPIRY_DAYS
+    ):
+        raise AppError("invalid_scope", "审稿链接参数不合法", 400)
+    now = datetime.now(UTC)
+    row = ReviewShare(
+        tenant_id=user.tenant_id,
+        content_id=content.id,
+        scope=payload.scope,
+        token_jti=uuid.uuid4().hex,
+        expires_at=now + timedelta(days=payload.expires_in_days),
+        created_by=str(user.id),
+        use_count=0,
+    )
+    session.add(row)
+    await session.flush()
+    await record(
+        session,
+        tenant_id=user.tenant_id,
+        action="review_share.create",
+        actor=user,
+        resource_type="review_share",
+        resource_id=str(row.id),
+        detail={"scope": payload.scope, "expires_in_days": payload.expires_in_days},
+        request=request,
+    )
+    await session.commit()
+    await session.refresh(row)
+    return _share_out(row)
+
+
+@router.get("/contents/{content_id}/review-shares", response_model=ShareList)
+async def list_shares(
+    content_id: str,
+    user: User = Depends(viewer_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> ShareList:
+    content = await load_owned_content(session, content_id, user)
+    rows = (
+        (
+            await session.execute(
+                select(ReviewShare)
+                .where(
+                    ReviewShare.content_id == content.id,
+                    ReviewShare.tenant_id == user.tenant_id,
+                )
+                .order_by(ReviewShare.created_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return ShareList(items=[_share_out(row) for row in rows])
+
+
+@router.delete("/review-shares/{share_id}", status_code=204)
+async def revoke_share(
+    share_id: str,
+    request: Request,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> Response:
+    row = await _owned_share(session, share_id, user)
+    if row.created_by != str(user.id) and user.role != "admin":
+        raise AppError("forbidden", "只能吊销自己创建的审稿链接", 403)
+    row.revoked_at = datetime.now(UTC)
+    await record(
+        session,
+        tenant_id=user.tenant_id,
+        action="review_share.revoke",
+        actor=user,
+        resource_type="review_share",
+        resource_id=str(row.id),
+        detail={"scope": row.scope},
+        request=request,
+    )
+    await session.commit()
+    return Response(status_code=204)
