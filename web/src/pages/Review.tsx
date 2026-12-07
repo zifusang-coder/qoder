@@ -20,14 +20,34 @@ export default function Review() {
   const [showResolved, setShowResolved] = useState(false);
 
   useEffect(() => {
+    const previousTitle = document.title;
+    // Track each tag we touch against its prior content; null means the tag
+    // did not exist before and should be removed again on unmount.
+    const previousMetas = new Map<HTMLMetaElement, string | null>();
+    const setMeta = (name: string, content: string) => {
+      let meta = document.querySelector<HTMLMetaElement>(
+        `meta[name="${name}"]`,
+      );
+      if (meta) {
+        previousMetas.set(meta, meta.getAttribute("content"));
+      } else {
+        meta = document.createElement("meta");
+        meta.setAttribute("name", name);
+        previousMetas.set(meta, null);
+        document.head.appendChild(meta);
+      }
+      meta.setAttribute("content", content);
+    };
     document.title = "内容审稿";
-    let meta = document.querySelector('meta[name="referrer"]');
-    if (!meta) {
-      meta = document.createElement("meta");
-      meta.setAttribute("name", "referrer");
-      document.head.appendChild(meta);
-    }
-    meta.setAttribute("content", "no-referrer");
+    setMeta("referrer", "no-referrer");
+    setMeta("robots", "noindex, nofollow");
+    return () => {
+      document.title = previousTitle;
+      previousMetas.forEach((content, meta) => {
+        if (content === null) meta.remove();
+        else meta.setAttribute("content", content);
+      });
+    };
   }, []);
 
   const review = useQuery({
@@ -52,11 +72,11 @@ export default function Review() {
     },
   });
 
-  if (review.isLoading) {
+  if (review.isLoading && review.data === undefined) {
     return <main className="p-8 text-center text-sm text-ink-500">加载中…</main>;
   }
 
-  if (review.isError) {
+  if (review.isError && review.data === undefined) {
     const error = review.error;
     const expired =
       error instanceof ApiError &&
@@ -102,6 +122,11 @@ export default function Review() {
 
   return (
     <main className="mx-auto max-w-3xl space-y-4 p-4 sm:p-6">
+      {review.isError && (
+        <p className="rounded-md bg-honey-50 px-3 py-2 text-xs text-ink-700">
+          内容刷新失败，显示的是上次加载的结果。
+        </p>
+      )}
       <header className="space-y-1">
         <p className="text-xs text-ink-500">
           审稿链接 · {data.share_scope === "comment" ? "可评论" : "仅查看"}

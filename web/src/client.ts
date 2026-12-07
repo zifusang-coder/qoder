@@ -14,7 +14,12 @@ export function handleUnauthorized(requestToken: string | null) {
   // clear the token if it is still the one the failing request was sent with.
   if (getToken() !== requestToken) return;
   setToken(null);
-  if (!location.pathname.endsWith("/login")) location.href = "/login";
+  // Public review links must stay readable for guests even when the browser
+  // still holds an expired staff token; only leave non-public pages.
+  const onPublicReview = location.pathname.startsWith("/review/");
+  if (!onPublicReview && !location.pathname.endsWith("/login")) {
+    location.href = "/login";
+  }
 }
 
 export class ApiError extends Error {
