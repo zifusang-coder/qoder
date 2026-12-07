@@ -15,7 +15,12 @@ def _normalize(value: str) -> str:
 
 
 def run_precheck(
-    body: str, *, platform: str, taboos: list[str], title: str = ""
+    body: str,
+    *,
+    platform: str,
+    taboos: list[str],
+    title: str = "",
+    content_status: str | None = None,
 ) -> dict:
     issues: list[dict] = []
 
@@ -25,6 +30,9 @@ def run_precheck(
 
     if not title.strip():
         issues.append(_issue("warn", "missing_title", "缺少一级标题"))
+
+    if content_status is not None and content_status not in {"approved", "published"}:
+        issues.append(_issue("warn", "content_not_approved", "稿件尚未通过审稿"))
 
     body_len = len(re.sub(r"\s+", "", body))
     min_len = MIN_LENGTH.get(platform, 0)

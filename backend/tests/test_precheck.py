@@ -313,7 +313,7 @@ async def test_precheck_banned_content_fails_and_records_events(
     body = response.json()
     assert body["passed"] is False
     assert body["errors"] == 2
-    assert body["warnings"] == 1
+    assert body["warnings"] == 2
     assert body["job"]["status"] == "precheck_failed"
     assert body["job"]["checks"] == _report_from(body)
 
@@ -513,7 +513,7 @@ async def test_precheck_uses_project_profile_taboos(client, db_session):
     assert response.status_code == 200
     body = response.json()
     assert body["passed"] is True
-    assert body["warnings"] == 1
+    assert body["warnings"] == 2
     taboo_issues = _taboo(_report_from(body))
     assert len(taboo_issues) == 1
     assert taboo_issues[0]["field"] == "body"
@@ -545,8 +545,9 @@ async def test_foreign_profile_taboos_do_not_leak(client, db_session):
     assert response.status_code == 200
     body = response.json()
     assert body["passed"] is True
-    assert body["warnings"] == 0
+    assert body["warnings"] == 1
     assert "persona_taboo" not in _issue_rules(_report_from(body))
+    assert "content_not_approved" in _issue_rules(_report_from(body))
 
 
 async def test_precheck_uses_pinned_version_not_latest(client, db_session):

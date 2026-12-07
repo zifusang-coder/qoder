@@ -132,7 +132,7 @@ async def test_full_mvp_flow(client, tmp_path, monkeypatch):
         precheck = precheck_response.json()
         assert precheck["passed"] is True
         assert precheck["errors"] == 0
-        assert precheck["warnings"] == 0
+        assert precheck["warnings"] == 1
         assert precheck["job"]["status"] == "awaiting_review"
 
         approved_response = await client.post(

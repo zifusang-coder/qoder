@@ -214,7 +214,11 @@ async def precheck_job(ctx: ToolContext, args: dict) -> ToolResult:
         if profile is not None:
             taboos = [str(item) for item in profile.taboos or []]
     report = run_precheck(
-        version.body, platform=job.platform, taboos=taboos, title=version.title
+        version.body,
+        platform=job.platform,
+        taboos=taboos,
+        title=version.title,
+        content_status=content.status,
     )
     # Read-only by contract (spec §6.2: "只返回结果"): the agent reports what the
     # precheck found, the job stays draft and a human advances it on the publish

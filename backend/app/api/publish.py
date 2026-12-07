@@ -45,6 +45,7 @@ from app.services.publish import (
     reopen,
     reschedule,
 )
+from app.services.review import unresolved_counts
 from app.skills.registry import SkillRegistry, get_registry
 from app.storage import StorageBackend, get_storage
 
@@ -142,6 +143,7 @@ class JobOut(BaseModel):
     attempts: int
     error: str
     checks: dict
+    unresolved_comments: int = 0
     created_at: datetime
     updated_at: datetime
 
@@ -175,6 +177,7 @@ def _out(
     content_excerpt: str = "",
     content_cover: str | None = None,
     account_name: str | None = None,
+    unresolved_comments: int = 0,
 ) -> JobOut:
     return JobOut(
         id=str(job.id),
@@ -199,6 +202,7 @@ def _out(
         attempts=job.attempts,
         error=job.error,
         checks=job.checks or {},
+        unresolved_comments=unresolved_comments,
         created_at=_utc(job.created_at),
         updated_at=_utc(job.updated_at),
     )
@@ -209,6 +213,8 @@ def _list_out(
     content: Content,
     version: ContentVersion | None,
     account: PlatformAccount | None,
+    *,
+    unresolved_comments: int = 0,
 ) -> JobOut:
     meta = version.meta if version is not None and isinstance(version.meta, dict) else {}
     cover = next(
@@ -227,6 +233,7 @@ def _list_out(
         content_excerpt=_excerpt(version.body) if version is not None else "",
         content_cover=cover,
         account_name=account.name if account is not None else None,
+        unresolved_comments=unresolved_comments,
     )
 
 
@@ -240,7 +247,8 @@ async def _job_out(
                 select(Content.kind).where(Content.id == job.content_id)
             )
         ).scalar_one_or_none() or ""
-    return _out(job, kind)
+    counts = await unresolved_counts(session, job.tenant_id, [job.content_id])
+    return _out(job, kind, unresolved_comments=counts.get(job.content_id, 0))
 
 
 def _job_id(job_id: str) -> uuid.UUID:
@@ -376,8 +384,14 @@ async def list_jobs(
         .offset(offset)
     )
     rows = (await session.execute(stmt)).all()
+    counts = await unresolved_counts(
+        session, user.tenant_id, [row[1].id for row in rows]
+    )
     return JobList(
-        items=[_list_out(*row) for row in rows],
+        items=[
+            _list_out(*row, unresolved_comments=counts.get(row[1].id, 0))
+            for row in rows
+        ],
         total=total,
     )
 
@@ -499,7 +513,10 @@ async def create_job(
             raise
         return await _replay_existing(session, existing, payload, user, response)
     await session.refresh(job)
-    return _out(job, content.kind)
+    counts = await unresolved_counts(session, user.tenant_id, [content.id])
+    return _out(
+        job, content.kind, unresolved_comments=counts.get(content.id, 0)
+    )
 
 
 @router.get("/jobs/{job_id}", response_model=JobOut)
@@ -577,6 +594,7 @@ async def precheck_job(
         title=version.title,
         platform=job.platform,
         taboos=taboos,
+        content_status=content.status,
     )
 
     try:

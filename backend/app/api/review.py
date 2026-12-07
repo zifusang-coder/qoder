@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.projects import _content_out
 from app.db import get_session
 from app.errors import AppError
 from app.models.project import Content, ContentVersion
@@ -17,6 +18,7 @@ from app.permissions import editor_access, has_role, viewer_access
 from app.services.audit import record
 from app.services.ratelimit import GuestCommentLimiter, get_guest_limiter
 from app.services.review import (
+    CONTENT_STATUS_FLOW,
     SHARE_EXPIRY_DAYS,
     SHARE_SCOPES,
     build_anchor,
@@ -64,6 +66,12 @@ class ResolveIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     resolved: bool
+
+
+class StatusIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["in_review", "approved"]
 
 
 class CommentOut(BaseModel):
@@ -286,6 +294,41 @@ async def delete_comment(
     await session.delete(comment)
     await session.commit()
     return Response(status_code=204)
+
+
+@router.patch("/contents/{content_id}/status")
+async def update_status(
+    content_id: str,
+    payload: StatusIn,
+    request: Request,
+    user: User = Depends(editor_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+):
+    content = await load_owned_content(session, content_id, user)
+    if payload.status == content.status:
+        return _content_out(content)
+    allowed = CONTENT_STATUS_FLOW.get(content.status, set())
+    if payload.status not in allowed:
+        raise AppError(
+            "invalid_status_transition",
+            f"不允许从 {content.status} 流转到 {payload.status}",
+            409,
+        )
+    previous = content.status
+    content.status = payload.status
+    await record(
+        session,
+        tenant_id=user.tenant_id,
+        action="content.review_status",
+        actor=user,
+        resource_type="content",
+        resource_id=str(content.id),
+        detail={"from": previous, "to": payload.status},
+        request=request,
+    )
+    await session.commit()
+    await session.refresh(content)
+    return _content_out(content)
 
 
 @router.get(
