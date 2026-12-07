@@ -860,7 +860,7 @@ export default function Publish() {
               {(job.unresolved_comments ?? 0) > 0 && (
                 <Link
                   className="mt-3 inline-flex rounded-full bg-honey-100 px-3 py-1 text-xs font-medium text-honey-700 hover:bg-honey-100"
-                  to={`/projects/${job.project_id}`}
+                  to={`/projects/${job.project_id}?review=${job.content_id}`}
                 >
                   待处理评论 {job.unresolved_comments} 条
                 </Link>

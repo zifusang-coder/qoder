@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { FormEvent, useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { FormEvent, useEffect, useRef, useState } from "react";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import { useAuth } from "../auth-context";
 import { api } from "../client";
 import MediaPreview from "../components/MediaPreview";
@@ -109,6 +109,18 @@ export default function ProjectDetail() {
     queryFn: () => api<Content[]>(`/projects/${projectId}/contents`),
     enabled: Boolean(projectId),
   });
+
+  // 支持 ?review=<contentId> 深链：内容列表就绪后一次性展开对应审稿面板。
+  // URL 参数保留不清除，已应用的参数值记录在 ref 中，避免反复覆盖用户手动开合。
+  const [searchParams] = useSearchParams();
+  const reviewParam = searchParams.get("review") ?? "";
+  const reviewAppliedRef = useRef("");
+  useEffect(() => {
+    if (!reviewParam || reviewAppliedRef.current === reviewParam) return;
+    if (!contents.data?.some((content) => content.id === reviewParam)) return;
+    reviewAppliedRef.current = reviewParam;
+    setReviewContentId(reviewParam);
+  }, [reviewParam, contents.data]);
 
   const media = useQuery({
     queryKey: ["media", projectId],
