@@ -10,23 +10,46 @@ interface Props {
 }
 
 export default function VersionDiffView({ contentId, versions }: Props) {
-  const sorted = [...versions].sort((a, b) => b.version - a.version);
-  const [b, setB] = useState<number>(sorted[0]?.version ?? 1);
-  const older = sorted.find((item) => item.version < b);
-  const [a, setA] = useState<number>(older?.version ?? b);
-  const enabled = a !== b && a > 0 && b > 0;
+  const sorted = versions.map((item) => item.version).sort((x, y) => x - y);
+  const [a, setA] = useState<number | null>(null);
+  const [b, setB] = useState<number | null>(null);
+  const effB = b ?? sorted.at(-1) ?? null;
+  const effA = a ?? sorted.at(-2) ?? effB;
+  const enabled = effA !== null && effB !== null && effA !== effB;
   const diff = useQuery({
-    queryKey: ["diff", contentId, a, b],
-    queryFn: () =>
-      api<VersionDiff>(`/contents/${contentId}/versions/${a}/diff/${b}`),
+    queryKey: ["diff", contentId, effA, effB],
+    queryFn: () => {
+      if (effA === null || effB === null) {
+        throw new Error("缺少对比版本");
+      }
+      return api<VersionDiff>(
+        `/contents/${contentId}/versions/${effA}/diff/${effB}`,
+      );
+    },
     enabled,
   });
+
+  if (versions.length === 0) {
+    return <p className="text-sm text-ink-500">加载版本…</p>;
+  }
 
   if (sorted.length < 2) {
     return <p className="text-sm text-ink-500">至少需要两个版本才能对比。</p>;
   }
 
-  const rows = diffRows(diff.data?.segments ?? []);
+  const pick = (older: number, newer: number) => {
+    setA(Math.min(older, newer));
+    setB(Math.max(older, newer));
+  };
+
+  const validDiff =
+    diff.data !== undefined &&
+    diff.data.a === effA &&
+    diff.data.b === effB
+      ? diff.data
+      : null;
+  const rows = validDiff ? diffRows(validDiff.segments) : [];
+  const allEqual = rows.length > 0 && rows.every((row) => row.kind === "equal");
 
   return (
     <div className="space-y-2">
@@ -35,12 +58,15 @@ export default function VersionDiffView({ contentId, versions }: Props) {
           旧版本
           <select
             className="ml-1 input text-sm text-ink-900"
-            value={a}
-            onChange={(event) => setA(Number(event.target.value))}
+            value={effA ?? ""}
+            onChange={(event) => {
+              const next = Number(event.target.value);
+              pick(next, effB ?? next);
+            }}
           >
-            {sorted.map((item) => (
-              <option key={item.id} value={item.version}>
-                v{item.version}
+            {sorted.map((version) => (
+              <option key={version} value={version}>
+                v{version}
               </option>
             ))}
           </select>
@@ -49,24 +75,32 @@ export default function VersionDiffView({ contentId, versions }: Props) {
           新版本
           <select
             className="ml-1 input text-sm text-ink-900"
-            value={b}
-            onChange={(event) => setB(Number(event.target.value))}
+            value={effB ?? ""}
+            onChange={(event) => {
+              const next = Number(event.target.value);
+              pick(effA ?? next, next);
+            }}
           >
-            {sorted.map((item) => (
-              <option key={item.id} value={item.version}>
-                v{item.version}
+            {sorted.map((version) => (
+              <option key={version} value={version}>
+                v{version}
               </option>
             ))}
           </select>
         </label>
-        {a === b && <span>请选择两个不同版本</span>}
+        {effA === effB && <span>请选择两个不同版本</span>}
       </div>
-      {diff.isLoading && <p className="text-sm text-ink-500">对比加载中…</p>}
+      {enabled && diff.isLoading && (
+        <p className="text-sm text-ink-500">对比加载中…</p>
+      )}
       {diff.isError && (
         <p className="text-sm text-coral-600">{errorText(diff.error)}</p>
       )}
-      {diff.isSuccess && (
+      {validDiff && (
         <div className="max-h-72 overflow-auto rounded border border-line bg-white font-mono text-xs">
+          {(allEqual || rows.length === 0) && (
+            <p className="p-2 text-ink-500">两个版本内容一致。</p>
+          )}
           {rows.map((row, index) => (
             <div
               key={index}
@@ -84,7 +118,6 @@ export default function VersionDiffView({ contentId, versions }: Props) {
               {row.text || " "}
             </div>
           ))}
-          {rows.length === 0 && <p className="p-2 text-ink-500">两个版本内容一致。</p>}
         </div>
       )}
     </div>
