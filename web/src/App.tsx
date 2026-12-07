@@ -18,6 +18,7 @@ import Profiles from "./pages/Profiles";
 import ProjectDetail from "./pages/ProjectDetail";
 import Projects from "./pages/Projects";
 import Publish from "./pages/Publish";
+import Review from "./pages/Review";
 import Settings from "./pages/Settings";
 import Team from "./pages/Team";
 import TeamRoles from "./pages/TeamRoles";
@@ -39,6 +40,7 @@ export default function App() {
   return (
     <Routes>
       <Route path="/login" element={<Login />} />
+      <Route path="/review/:token" element={<Review />} />
       <Route element={<ProtectedLayout />}>
         <Route path="/change-password" element={<ChangePassword />} />
         <Route element={<Layout />}>
