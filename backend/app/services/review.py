@@ -130,7 +130,9 @@ def verify_file_ref(
     current = now or datetime.now(UTC)
     if exp <= int(current.timestamp()):
         return False
-    return hmac.compare_digest(sign_file_ref(jti, ref, exp), sig or "")
+    return hmac.compare_digest(
+        sign_file_ref(jti, ref, exp).encode(), (sig or "").encode()
+    )
 
 
 def build_file_url(

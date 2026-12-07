@@ -164,3 +164,9 @@ def test_file_signature_binds_jti_ref_and_expiry():
     )
     assert url.startswith("/api/public/review/tok/files?ref=images%2Fa%20b.png&exp=")
     assert "sig=" in url
+
+
+def test_file_signature_rejects_non_ascii_without_raising():
+    now = datetime(2026, 12, 6, 8, 0, tzinfo=UTC)
+    exp = int(now.timestamp()) + 900
+    assert not verify_file_ref("j1", "images/a.png", exp, "签名", now=now)
