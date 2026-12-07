@@ -59,6 +59,7 @@ export interface Content {
   title: string;
   current_version: number;
   status: string;
+  unresolved_comments?: number;
 }
 
 export interface Version {
@@ -107,6 +108,7 @@ export interface Job {
   attempts: number;
   error: string;
   checks: JobChecks;
+  unresolved_comments?: number;
   created_at: string;
   updated_at: string;
 }
@@ -478,6 +480,8 @@ export function projectStatusLabel(status: string): string {
 
 export const CONTENT_STATUS_LABELS: Record<string, string> = {
   draft: "草稿",
+  in_review: "审稿中",
+  approved: "已通过",
   published: "已发布",
   archived: "已归档",
 };
