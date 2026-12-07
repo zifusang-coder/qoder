@@ -1,6 +1,6 @@
-import mimetypes
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import PurePosixPath
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -34,6 +34,14 @@ from app.storage import StorageError, StorageNotFound, get_storage
 
 router = APIRouter(tags=["review"])
 public_router = APIRouter(prefix="/public/review", tags=["review-public"])
+
+PUBLIC_IMAGE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
 
 
 class AnchorIn(BaseModel):
@@ -129,6 +137,13 @@ def _comment_out(comment: ContentComment, located: dict) -> CommentOut:
         resolved_at=comment.resolved_at,
         created_at=comment.created_at,
     )
+
+
+def _public_comment_out(comment: ContentComment, located: dict) -> CommentOut:
+    out = _comment_out(comment, located)
+    if not comment.is_guest and "@" in out.author_name:
+        out = out.model_copy(update={"author_name": "成员"})
+    return out
 
 
 async def _owned_comment(
@@ -229,7 +244,7 @@ async def create_comment(
         body=payload.body.strip(),
         anchor=anchor,
         author_user_id=user.id,
-        author_name=(user.display_name or user.email)[:40],
+        author_name=(user.display_name or "成员")[:40],
         is_guest=False,
     )
     session.add(comment)
@@ -472,7 +487,9 @@ class GuestCommentIn(BaseModel):
     author_name: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=40)
     ]
-    body: str = Field(min_length=1, max_length=2000)
+    body: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)
+    ]
 
 
 def _client_ip(request: Request) -> str:
@@ -537,7 +554,7 @@ async def public_review(
         body=body,
         comments=CommentList(
             items=[
-                _comment_out(comment, locate_anchor(body, comment.anchor))
+                _public_comment_out(comment, locate_anchor(body, comment.anchor))
                 for comment in rows
             ]
         ),
@@ -606,7 +623,7 @@ async def public_comment(
     session.add(comment)
     await session.commit()
     await session.refresh(comment)
-    return _comment_out(comment, locate_anchor(body, None))
+    return _public_comment_out(comment, locate_anchor(body, None))
 
 
 @public_router.get("/{token}/files")
@@ -632,18 +649,21 @@ async def public_file(
     ).scalar_one_or_none()
     if content is None:
         raise AppError("review_share_not_found", "审稿链接无效", 404)
+    media_type = PUBLIC_IMAGE_TYPES.get(PurePosixPath(ref).suffix.lower())
+    if media_type is None:
+        raise AppError("unsupported_media_type", "不支持的文件类型", 415)
     try:
         data = get_storage().read_bytes(str(content.project_id), ref)
     except StorageNotFound:
         raise AppError("not_found", "图片不存在", 404) from None
     except StorageError:
         raise AppError("invalid_ref", "图片路径不合法", 400) from None
-    media_type = mimetypes.guess_type(ref)[0] or "application/octet-stream"
     return Response(
         content=data,
         media_type=media_type,
         headers={
             "X-Content-Type-Options": "nosniff",
             "Cache-Control": "private, max-age=900",
+            "Referrer-Policy": "no-referrer",
         },
     )

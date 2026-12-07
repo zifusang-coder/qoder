@@ -1,3 +1,11 @@
+import uuid
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import select
+
+from app.models.base import DEFAULT_TENANT_ID
+from app.models.review import ContentComment, ReviewShare
+from app.services.review import sign_file_ref
 from app.storage import get_storage
 
 
@@ -112,3 +120,76 @@ async def test_expired_and_revoked_share_return_410(client):
     revoked = await client.get(f"/api/public/review/{share['token']}")
     assert revoked.status_code == 410
     assert revoked.json()["code"] == "review_share_expired"
+
+
+async def _share_jti(db_session, share_id: str) -> str:
+    row = (
+        await db_session.execute(
+            select(ReviewShare).where(ReviewShare.id == uuid.UUID(share_id))
+        )
+    ).scalar_one()
+    return row.token_jti
+
+
+def _signed_url(token: str, jti: str, ref: str) -> str:
+    exp = int((datetime.now(UTC) + timedelta(minutes=5)).timestamp())
+    sig = sign_file_ref(jti, ref, exp)
+    return f"/api/public/review/{token}/files?ref={ref}&exp={exp}&sig={sig}"
+
+
+async def test_public_file_rejects_non_image(client, db_session):
+    content, share = await _share(client, scope="view")
+    jti = await _share_jti(db_session, share["id"])
+    storage = get_storage()
+    storage.save_bytes(
+        str(content["project_id"]), "files/evil.html", b"<script>alert(1)</script>"
+    )
+    evil = await client.get(_signed_url(share["token"], jti, "files/evil.html"))
+    assert evil.status_code == 415
+    assert evil.json()["code"] == "unsupported_media_type"
+
+    storage.save_bytes(
+        str(content["project_id"]), "images/cover.png", b"\x89PNG\r\n\x1a\n"
+    )
+    png = await client.get(_signed_url(share["token"], jti, "images/cover.png"))
+    assert png.status_code == 200
+    assert png.headers["content-type"] == "image/png"
+    assert png.headers["x-content-type-options"] == "nosniff"
+    assert png.headers["referrer-policy"] == "no-referrer"
+
+
+async def test_public_page_masks_staff_email(client, db_session):
+    content, share = await _share(client, scope="view")
+    db_session.add(
+        ContentComment(
+            tenant_id=DEFAULT_TENANT_ID,
+            content_id=uuid.UUID(content["id"]),
+            version=1,
+            parent_id=None,
+            body="staff note",
+            anchor=None,
+            author_user_id=None,
+            author_name="someone@example.com",
+            is_guest=False,
+        )
+    )
+    await db_session.commit()
+
+    page = await client.get(f"/api/public/review/{share['token']}")
+    assert page.status_code == 200
+    assert "@example.com" not in page.text
+    staff = [c for c in page.json()["comments"]["items"] if not c["is_guest"]]
+    assert staff[0]["author_name"] == "成员"
+
+    listed = await client.get(f"/api/contents/{content['id']}/comments")
+    assert listed.status_code == 200
+    assert listed.json()["items"][0]["author_name"] == "someone@example.com"
+
+
+async def test_guest_comment_blank_body_rejected(client):
+    _, share = await _share(client)
+    blank = await client.post(
+        f"/api/public/review/{share['token']}/comments",
+        json={"body": " ", "author_name": "访客"},
+    )
+    assert blank.status_code == 422
