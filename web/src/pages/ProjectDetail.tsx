@@ -4,6 +4,7 @@ import { Link, useParams } from "react-router-dom";
 import { useAuth } from "../auth-context";
 import { api } from "../client";
 import MediaPreview from "../components/MediaPreview";
+import ReviewWorkspace from "../components/ReviewWorkspace";
 import { useLiveSnapshot } from "../live";
 import {
   COVER_RATIOS,
@@ -69,6 +70,7 @@ export default function ProjectDetail() {
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [openVersions, setOpenVersions] = useState("");
+  const [reviewContentId, setReviewContentId] = useState("");
   const [confirmDeleteContent, setConfirmDeleteContent] = useState("");
   const [sourceId, setSourceId] = useState("");
   const [targetPlatform, setTargetPlatform] = useState("xiaohongshu");
@@ -948,6 +950,11 @@ export default function ProjectDetail() {
                       {platformLabel(content.platform)} ·{" "}
                       {contentKindLabel(content.kind)} ·{" "}
                       {contentStatusLabel(content.status)} · v{content.current_version}
+                      {(content.unresolved_comments ?? 0) > 0 && (
+                        <span className="ml-2 badge bg-honey-100 text-honey-700">
+                          {content.unresolved_comments} 条待处理
+                        </span>
+                      )}
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-2">
@@ -961,6 +968,17 @@ export default function ProjectDetail() {
                       }
                     >
                       {openVersions === content.id ? "收起版本" : "查看版本"}
+                    </button>
+                    <button
+                      type="button"
+                      className="rounded border border-line px-3 py-1.5 text-sm text-ink-700 hover:border-brand-300 hover:text-brand-700"
+                      onClick={() =>
+                        setReviewContentId(
+                          reviewContentId === content.id ? "" : content.id,
+                        )
+                      }
+                    >
+                      {reviewContentId === content.id ? "收起审稿" : "审稿"}
                     </button>
                     <button
                       type="button"
@@ -1110,6 +1128,10 @@ export default function ProjectDetail() {
                       <p className="text-sm text-ink-500">暂无版本。</p>
                     )}
                   </div>
+                )}
+
+                {reviewContentId === content.id && (
+                  <ReviewWorkspace content={content} canWrite={canWrite} />
                 )}
               </article>
             );
