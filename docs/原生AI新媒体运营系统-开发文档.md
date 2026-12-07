@@ -294,6 +294,13 @@ cost_estimate_tokens: 6000
     manifest.json                        # 项目元数据(DB 为准,文件为快照)
   ```
 
+#### 4.3.1 审稿协作(批次 2 已落地)
+
+- 行内评论:新表 `content_comments`(见 5.1)按内容与版本保存评论,锚点为正文码点区间加引用与前后文;跨版本按引用自动重定位,失败时标记为已失效而不是丢弃。评论支持一层回复、解决/重开;创建/解决/重开为 editor 及以上,删除仅作者本人或 admin。
+- 免登录审稿:新表 `review_shares` 保存 `view` / `comment` 两种作用域与 1 / 7 / 30 天有效期,令牌为独立 JWT(`typ=review_share`),按 `jti` 支持吊销,过期或吊销返回 410 `review_share_expired`;访客评论只允许顶层,昵称 ≤40 字、正文 ≤2000 字,每令牌每 IP 每分钟 5 条、每小时 30 条(`guest_comment_rate_limited`)。公开接口只暴露单篇内容,正文图片经 15 分钟 HMAC 签名 URL 提供,签名绑定令牌、资源引用与过期时间。
+- 版本对比:`GET /contents/{id}/versions/{a}/diff/{b}` 返回行级 diff;两侧正文合计超过 200KB 返回 422 `diff_too_large`,提示改用版本切换。查看评论、版本、diff 与审稿链接列表为 viewer 及以上。
+- 审稿状态:内容 `status` 按 `draft → in_review → approved` 流转,`approved → in_review` 可退回,非法流转返回 409 `invalid_status_transition`,每次流转写 `content.review_status` 审计;发布前检查在未通过审稿时追加 `content_not_approved` 警告但不阻断发布。审稿链接创建/吊销写 `review_share.create` / `review_share.revoke` 审计,detail 不含令牌、签名、正文或访客昵称。
+
 ### 4.4 发布中心
 
 #### 4.4.1 通道抽象
