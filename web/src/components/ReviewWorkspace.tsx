@@ -16,6 +16,8 @@ import {
   type VersionList,
 } from "../types";
 import AnchoredBody from "./AnchoredBody";
+import SharePanel from "./SharePanel";
+import VersionDiffView from "./VersionDiffView";
 
 interface Props {
   content: Content;
@@ -198,6 +200,9 @@ export default function ReviewWorkspace({ content, canWrite }: Props) {
           已选中第 {range.start}–{range.end} 字，可添加行内评论。
         </p>
       )}
+
+      <VersionDiffView contentId={content.id} versions={versions.data?.items ?? []} />
+      <SharePanel contentId={content.id} canWrite={canWrite} />
 
       <div className="space-y-2 rounded border border-line bg-white p-3">
         {replyTo && (
