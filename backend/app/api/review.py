@@ -429,7 +429,7 @@ async def revoke_share(
     session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> Response:
     row = await _owned_share(session, share_id, user)
-    if row.created_by != str(user.id) and user.role != "admin":
+    if row.created_by != str(user.id) and not has_role(user, "admin"):
         raise AppError("forbidden", "只能吊销自己创建的审稿链接", 403)
     row.revoked_at = datetime.now(UTC)
     await record(

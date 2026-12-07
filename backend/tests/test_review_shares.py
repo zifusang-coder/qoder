@@ -1,8 +1,11 @@
 import uuid
 from datetime import UTC, datetime, timedelta
 
+from app.deps import get_current_user
+from app.main import app
 from app.models.base import DEFAULT_TENANT_ID
 from app.models.review import ReviewShare
+from app.models.user import User
 from app.services.review import decode_share_token
 
 
@@ -98,11 +101,34 @@ async def test_revoke_requires_creator_or_admin(client, db_session):
             json={"scope": "view"},
         )
     ).json()
+
+    # 非创建者的 editor 不能吊销他人的审稿链接
+    editor = User(
+        id=uuid.uuid4(),
+        tenant_id=DEFAULT_TENANT_ID,
+        email="editor@local",
+        password_hash="x",
+        display_name="Editor",
+        role="editor",
+        is_active=True,
+        must_change_password=False,
+        is_platform_admin=False,
+        token_version=0,
+    )
+    previous = app.dependency_overrides[get_current_user]
+    app.dependency_overrides[get_current_user] = lambda: editor
+    try:
+        denied = await client.delete(f"/api/review-shares/{share['id']}")
+        assert denied.status_code == 403
+    finally:
+        app.dependency_overrides[get_current_user] = previous
+
+    # 非创建者但角色为 admin 及以上（owner 最高）可以吊销
     await db_session.execute(
         ReviewShare.__table__.update()
         .where(ReviewShare.id == uuid.UUID(share["id"]))
         .values(created_by="someone-else")
     )
     await db_session.commit()
-    denied = await client.delete(f"/api/review-shares/{share['id']}")
-    assert denied.status_code == 403
+    allowed = await client.delete(f"/api/review-shares/{share['id']}")
+    assert allowed.status_code == 204
