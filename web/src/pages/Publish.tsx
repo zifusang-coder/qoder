@@ -857,6 +857,15 @@ export default function Publish() {
                 </div>
               )}
 
+              {(job.unresolved_comments ?? 0) > 0 && (
+                <Link
+                  className="mt-3 inline-flex rounded-full bg-honey-100 px-3 py-1 text-xs font-medium text-honey-700 hover:bg-honey-100"
+                  to={`/projects/${job.project_id}`}
+                >
+                  待处理评论 {job.unresolved_comments} 条
+                </Link>
+              )}
+
               {missingAccount && job.status === "approved" && (
                 <p className="mt-3 text-sm text-honey-600">
                   该任务创建时未关联账号，请取消后在项目详情重新创建并选择账号。
