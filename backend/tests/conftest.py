@@ -17,8 +17,10 @@ from app.models.tenant import Tenant
 from app.models.user import User
 from app.seed import ensure_admin
 from app.services.ratelimit import (
+    GuestCommentLimiter,
     InMemoryRateLimitStore,
     LoginRateLimiter,
+    get_guest_limiter,
     get_login_limiter,
 )
 from app.skills.registry import get_registry
@@ -40,6 +42,15 @@ def login_limiter():
     app.dependency_overrides[get_login_limiter] = lambda: limiter
     yield limiter
     app.dependency_overrides.pop(get_login_limiter, None)
+
+
+@pytest.fixture(autouse=True)
+def guest_limiter():
+    # 访客评论限流同样使用独立内存计数，避免用例之间互相触发限流
+    limiter = GuestCommentLimiter(InMemoryRateLimitStore())
+    app.dependency_overrides[get_guest_limiter] = lambda: limiter
+    yield limiter
+    app.dependency_overrides.pop(get_guest_limiter, None)
 
 
 @pytest_asyncio.fixture

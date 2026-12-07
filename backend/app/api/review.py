@@ -1,28 +1,36 @@
+import mimetypes
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_session
 from app.errors import AppError
-from app.models.project import ContentVersion
+from app.models.project import Content, ContentVersion
 from app.models.review import ContentComment, ReviewShare
 from app.models.user import User
 from app.permissions import editor_access, has_role, viewer_access
 from app.services.audit import record
+from app.services.ratelimit import GuestCommentLimiter, get_guest_limiter
 from app.services.review import (
     SHARE_EXPIRY_DAYS,
     SHARE_SCOPES,
     build_anchor,
+    build_file_url,
     build_share_token,
+    image_refs,
     line_diff,
     load_owned_content,
+    load_share,
     locate_anchor,
+    touch_share,
+    verify_file_ref,
 )
+from app.storage import StorageError, StorageNotFound, get_storage
 
 router = APIRouter(tags=["review"])
 public_router = APIRouter(prefix="/public/review", tags=["review-public"])
@@ -444,3 +452,198 @@ async def revoke_share(
     )
     await session.commit()
     return Response(status_code=204)
+
+
+class PublicReviewOut(BaseModel):
+    content_id: str
+    title: str
+    platform: str
+    version: int
+    body: str
+    comments: CommentList
+    files: dict[str, str]
+    can_comment: bool
+    share_scope: str
+
+
+class GuestCommentIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    author_name: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=40)
+    ]
+    body: str = Field(min_length=1, max_length=2000)
+
+
+def _client_ip(request: Request) -> str:
+    if request.client is None or not request.client.host:
+        return "unknown"
+    return request.client.host
+
+
+@public_router.get("/{token}", response_model=PublicReviewOut)
+async def public_review(
+    token: str,
+    response: Response,
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> PublicReviewOut:
+    share, _payload = await load_share(session, token)
+    content = (
+        await session.execute(
+            select(Content).where(
+                Content.id == share.content_id,
+                Content.tenant_id == share.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if content is None:
+        raise AppError("review_share_not_found", "审稿链接无效", 404)
+
+    if content.current_version >= 1:
+        version = (
+            await session.execute(
+                select(ContentVersion).where(
+                    ContentVersion.content_id == content.id,
+                    ContentVersion.version == content.current_version,
+                )
+            )
+        ).scalar_one_or_none()
+    else:
+        version = None
+    body = version.body if version is not None else ""
+    version_no = version.version if version is not None else 0
+
+    rows = (
+        await session.execute(
+            select(ContentComment)
+            .where(
+                ContentComment.content_id == content.id,
+                ContentComment.tenant_id == content.tenant_id,
+            )
+            .order_by(ContentComment.created_at)
+        )
+    ).scalars().all()
+    files = {
+        ref: build_file_url(token=token, jti=share.token_jti, ref=ref)
+        for ref in image_refs(body)
+    }
+    await touch_share(session, share)
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return PublicReviewOut(
+        content_id=str(content.id),
+        title=content.title,
+        platform=content.platform,
+        version=version_no,
+        body=body,
+        comments=CommentList(
+            items=[
+                _comment_out(comment, locate_anchor(body, comment.anchor))
+                for comment in rows
+            ]
+        ),
+        files=files,
+        can_comment=share.scope == "comment",
+        share_scope=share.scope,
+    )
+
+
+@public_router.post(
+    "/{token}/comments", response_model=CommentOut, status_code=201
+)
+async def public_comment(
+    token: str,
+    payload: GuestCommentIn,
+    request: Request,
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+    limiter: GuestCommentLimiter = Depends(get_guest_limiter),  # noqa: B008
+) -> CommentOut:
+    share, _payload = await load_share(session, token)
+    if share.scope != "comment":
+        raise AppError(
+            "review_share_scope_denied", "该链接只允许查看，不能评论", 403
+        )
+    ip = _client_ip(request)
+    decision = await limiter.check(jti=share.token_jti, ip=ip)
+    if not decision.allowed:
+        raise AppError(
+            "guest_comment_rate_limited",
+            "评论过于频繁，请稍后再试",
+            429,
+            headers={"Retry-After": str(decision.retry_after)},
+        )
+
+    content = (
+        await session.execute(
+            select(Content).where(
+                Content.id == share.content_id,
+                Content.tenant_id == share.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if content is None or content.current_version < 1:
+        raise AppError("invalid_state", "内容还没有可审稿的版本", 409)
+    body = (
+        await session.execute(
+            select(ContentVersion.body).where(
+                ContentVersion.content_id == content.id,
+                ContentVersion.version == content.current_version,
+            )
+        )
+    ).scalar_one()
+
+    await limiter.record(jti=share.token_jti, ip=ip)
+    comment = ContentComment(
+        tenant_id=content.tenant_id,
+        content_id=content.id,
+        version=content.current_version,
+        parent_id=None,
+        body=payload.body.strip(),
+        anchor=None,
+        author_user_id=None,
+        author_name=payload.author_name.strip()[:40],
+        is_guest=True,
+    )
+    session.add(comment)
+    await session.commit()
+    await session.refresh(comment)
+    return _comment_out(comment, locate_anchor(body, None))
+
+
+@public_router.get("/{token}/files")
+async def public_file(
+    token: str,
+    ref: str,
+    exp: int,
+    sig: str,
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> Response:
+    share, _payload = await load_share(session, token)
+    if not verify_file_ref(share.token_jti, ref, exp, sig):
+        raise AppError(
+            "review_file_signature_invalid", "图片链接无效或已过期", 403
+        )
+    content = (
+        await session.execute(
+            select(Content).where(
+                Content.id == share.content_id,
+                Content.tenant_id == share.tenant_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if content is None:
+        raise AppError("review_share_not_found", "审稿链接无效", 404)
+    try:
+        data = get_storage().read_bytes(str(content.project_id), ref)
+    except StorageNotFound:
+        raise AppError("not_found", "图片不存在", 404) from None
+    except StorageError:
+        raise AppError("invalid_ref", "图片路径不合法", 400) from None
+    media_type = mimetypes.guess_type(ref)[0] or "application/octet-stream"
+    return Response(
+        content=data,
+        media_type=media_type,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=900",
+        },
+    )

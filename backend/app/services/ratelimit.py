@@ -116,6 +116,40 @@ class LoginRateLimiter:
         await self.store.reset(self._email_key(email, bucket))
 
 
+@dataclass(frozen=True)
+class GuestCommentLimiter:
+    store: RateLimitStore = field(repr=False)
+    minute_limit: int = 5
+    hour_limit: int = 30
+    clock: Callable[[], float] = field(default=time.time, repr=False)
+
+    async def check(self, *, jti: str, ip: str) -> RateLimitDecision:
+        now = self.clock()
+        minute_bucket = int(now // 60)
+        hour_bucket = int(now // 3600)
+        if await self.store.get(self._key(jti, ip, "m", minute_bucket)) >= self.minute_limit:
+            return RateLimitDecision(False, max(1, 60 - int(now % 60)))
+        if await self.store.get(self._key(jti, ip, "h", hour_bucket)) >= self.hour_limit:
+            return RateLimitDecision(False, max(1, 3600 - int(now % 3600)))
+        return RateLimitDecision(True)
+
+    async def record(self, *, jti: str, ip: str) -> None:
+        now = self.clock()
+        await self.store.incr(self._key(jti, ip, "m", int(now // 60)), 60)
+        await self.store.incr(self._key(jti, ip, "h", int(now // 3600)), 3600)
+
+    @staticmethod
+    def _key(jti: str, ip: str, window: str, bucket: int) -> str:
+        return f"rl:guest:{jti}:{ip}:{window}:{bucket}"
+
+
+@lru_cache
+def get_guest_limiter() -> GuestCommentLimiter:
+    settings = get_settings()
+    client = Redis.from_url(settings.redis_url, decode_responses=True)
+    return GuestCommentLimiter(RedisRateLimitStore(client))
+
+
 @lru_cache
 def get_login_limiter() -> LoginRateLimiter:
     settings = get_settings()
