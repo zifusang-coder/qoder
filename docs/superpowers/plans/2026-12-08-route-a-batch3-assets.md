@@ -4070,7 +4070,7 @@ import { insertAssetRef, type Asset } from "../assets";
             </div>
 ```
 
-创建表单结束标签 `</form>` 之前（同一条件块内）加入：
+创建表单结束标签 `</form>` 之后（`canWrite` 条件块之外）加入——审查发现放在 form 内会让搜索框回车触发创建表单提交：
 
 ```tsx
           {assetPickerOpen && (
@@ -4112,12 +4112,17 @@ import type { PreviewUrls } from "../assets";
       );
       const latest = [...versions.items].sort((a, b) => b.version - a.version)[0];
       const raw = latest?.body ?? "";
+      // 后端 /assets/preview-urls 单次最多 50 个引用，按 50 分批合并。
       const body = await resolvePreviewBody(raw, async (refs) => {
-        const resp = await api<PreviewUrls>("/assets/preview-urls", {
-          method: "POST",
-          body: JSON.stringify({ refs }),
-        });
-        return resp.urls;
+        const merged: Record<string, string> = {};
+        for (let i = 0; i < refs.length; i += 50) {
+          const resp = await api<PreviewUrls>("/assets/preview-urls", {
+            method: "POST",
+            body: JSON.stringify({ refs: refs.slice(i, i + 50) }),
+          });
+          Object.assign(merged, resp.urls);
+        }
+        return merged;
       });
       setPreviewBodies((prev) => ({
         ...prev,
@@ -4352,6 +4357,8 @@ export default function BrandKitPanel() {
   );
 }
 ```
+
+实施修正（已落地，见 ledger Task 12）：`errorText` 改为复用 `web/src/types.ts` 的共享实现（可解析 FastAPI `detail[]`，无回退文案差异时显示“请求失败”）；Logo/二维码增加管理员可见的「清除」按钮（`patch({...: null})`）；`patch()` 会清空上一次的保存提示；`setFont` 去掉 `as BrandFont` 断言；素材选择器搜索框 300ms 防抖并以 `term` 作为查询键，超过 60 条时提示改用关键词搜索。
 
 - [ ] **Step 9: 设置页挂载品牌套件**
 
