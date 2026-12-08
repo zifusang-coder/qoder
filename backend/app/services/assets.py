@@ -1,4 +1,4 @@
-"""素材库纯函数：类型判定、标签规范化、引用解析、签名与品牌套件校验。"""
+"""素材库纯函数：类型判定、标签规范化、引用解析、签名、图片校验与品牌套件校验。"""
 
 import hashlib
 import hmac
@@ -185,6 +185,12 @@ def inspect_image(data: bytes) -> tuple[int, int, str, bytes]:
             canvas.save(thumb, format="JPEG", quality=85)
     except AppError:
         raise
-    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
+    except (
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        OSError,
+        SyntaxError,
+        ValueError,
+    ):
         raise AppError("asset_type_unsupported", "图片内容无法识别", 415) from None
     return width, height, mime, thumb.getvalue()

@@ -93,15 +93,28 @@ def _png(size=(40, 20)) -> bytes:
     return buf.getvalue()
 
 
+def _bmp() -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", (10, 10), (1, 2, 3)).save(buf, format="BMP")
+    return buf.getvalue()
+
+
 def test_inspect_image_returns_dims_mime_and_jpeg_thumb():
-    width, height, mime, thumb = inspect_image(_png((40, 20)))
-    assert (width, height, mime) == (40, 20, "image/png")
+    width, height, mime, thumb = inspect_image(_png((1024, 512)))
+    assert (width, height, mime) == (1024, 512, "image/png")
     with Image.open(BytesIO(thumb)) as image:
         assert image.format == "JPEG"
-        assert max(image.size) <= THUMB_SIZE
+        assert image.size == (THUMB_SIZE, THUMB_SIZE // 2)
 
 
 def test_inspect_image_rejects_non_image_bytes():
     with pytest.raises(AppError) as err:
         inspect_image(b"not an image")
     assert err.value.code == "asset_type_unsupported"
+
+
+def test_inspect_image_rejects_unsupported_real_format():
+    with pytest.raises(AppError) as err:
+        inspect_image(_bmp())
+    assert err.value.code == "asset_type_unsupported"
+    assert err.value.status == 415
