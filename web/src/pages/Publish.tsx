@@ -15,8 +15,10 @@ import {
 import {
   needsBodyFetch,
   previewBodyText,
+  resolvePreviewBody,
   type PreviewBody,
 } from "../publishPreview";
+import type { PreviewUrls } from "../assets";
 import { formatTime, toDatetimeLocal, toScheduledAt } from "../schedule";
 import { slotSuggestions } from "../slots";
 import {
@@ -401,9 +403,17 @@ export default function Publish() {
         `/contents/${job.content_id}/versions`,
       );
       const latest = [...versions.items].sort((a, b) => b.version - a.version)[0];
+      const raw = latest?.body ?? "";
+      const body = await resolvePreviewBody(raw, async (refs) => {
+        const resp = await api<PreviewUrls>("/assets/preview-urls", {
+          method: "POST",
+          body: JSON.stringify({ refs }),
+        });
+        return resp.urls;
+      });
       setPreviewBodies((prev) => ({
         ...prev,
-        [job.id]: { status: "ok", body: latest?.body ?? "" },
+        [job.id]: { status: "ok", body },
       }));
     } catch {
       // 失败不缓存空正文：保留错误态，展开重试时重新拉取。

@@ -3,8 +3,10 @@ import { FormEvent, useEffect, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { useAuth } from "../auth-context";
 import { api } from "../client";
+import AssetPicker from "../components/AssetPicker";
 import MediaPreview from "../components/MediaPreview";
 import ReviewWorkspace from "../components/ReviewWorkspace";
+import { insertAssetRef, type Asset } from "../assets";
 import { useLiveSnapshot } from "../live";
 import {
   COVER_RATIOS,
@@ -69,6 +71,7 @@ export default function ProjectDetail() {
   const [kind, setKind] = useState("article");
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
+  const [assetPickerOpen, setAssetPickerOpen] = useState(false);
   const [openVersions, setOpenVersions] = useState("");
   const [reviewContentId, setReviewContentId] = useState("");
   const [confirmDeleteContent, setConfirmDeleteContent] = useState("");
@@ -317,6 +320,11 @@ export default function ProjectDetail() {
     });
   }
 
+  function handlePickAsset(asset: Asset) {
+    setBody((prev) => insertAssetRef(prev, asset));
+    setAssetPickerOpen(false);
+  }
+
   function submitRepurpose(event: FormEvent) {
     event.preventDefault();
     const effectiveSource = sourceId || contents.data?.[0]?.id || "";
@@ -450,8 +458,17 @@ export default function ProjectDetail() {
                 placeholder="内容标题"
               />
             </label>
-            <label className="block space-y-1 text-sm text-ink-500">
-              <span>正文</span>
+            <div className="space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="text-sm text-ink-500">正文</span>
+                <button
+                  type="button"
+                  className="btn-secondary text-xs"
+                  onClick={() => setAssetPickerOpen(true)}
+                >
+                  插入素材
+                </button>
+              </div>
               <textarea
                 className="input text-ink-900"
                 rows={10}
@@ -459,7 +476,7 @@ export default function ProjectDetail() {
                 onChange={(e) => setBody(e.target.value)}
                 placeholder="粘贴或撰写正文"
               />
-            </label>
+            </div>
             {createContent.isError && (
               <p className="text-sm text-coral-600">
                 {errorText(createContent.error)}
@@ -471,6 +488,13 @@ export default function ProjectDetail() {
             >
               {createContent.isPending ? "创建中…" : "创建内容"}
             </button>
+            {assetPickerOpen && (
+              <AssetPicker
+                title="插入素材"
+                onPick={handlePickAsset}
+                onClose={() => setAssetPickerOpen(false)}
+              />
+            )}
           </form>
           )}
 
