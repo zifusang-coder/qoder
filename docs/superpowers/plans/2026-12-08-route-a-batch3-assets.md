@@ -1170,6 +1170,23 @@ async def test_cross_tenant_asset_is_404(client, db_session):
     resp = await client.patch(f"/api/assets/{other.id}", json={"title": "hack"})
     assert resp.status_code == 404
     assert resp.json()["code"] == "asset_not_found"
+
+
+async def test_tag_filter_normalizes_case_and_space(client):
+    await upload(client, title="品牌图", tags="Brand")
+    by_tag = (await client.get("/api/assets?tag=BRAND")).json()
+    assert by_tag["total"] == 1
+    assert by_tag["items"][0]["title"] == "品牌图"
+
+
+async def test_ref_usage_returns_contents_and_brand_kit_shape(client):
+    asset = (await upload(client, title="引用图")).json()
+    resp = await client.get(f"/api/assets/{asset['id']}/usage")
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "contents": [],
+        "brand_kit": {"logo": False, "qr": False},
+    }
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -1326,16 +1343,16 @@ async def _tags_for(
     return result
 
 
-async def _owned_asset(
-    session: AsyncSession, asset_id: str, user: User, *, include_deleted: bool = False
-) -> Asset:
+async def _owned_asset(session: AsyncSession, asset_id: str, user: User) -> Asset:
     try:
         parsed = uuid.UUID(asset_id)
     except (ValueError, TypeError):
         raise AppError("asset_not_found", "素材不存在", 404) from None
-    query = select(Asset).where(Asset.id == parsed, Asset.tenant_id == user.tenant_id)
-    if not include_deleted:
-        query = query.where(Asset.deleted_at.is_(None))
+    query = select(Asset).where(
+        Asset.id == parsed,
+        Asset.tenant_id == user.tenant_id,
+        Asset.deleted_at.is_(None),
+    )
     row = (await session.execute(query)).scalar_one_or_none()
     if row is None:
         raise AppError("asset_not_found", "素材不存在", 404)
@@ -1395,7 +1412,7 @@ async def upload_asset(
             if thumb
             else None
         )
-    except StorageError:
+    except (StorageError, OSError):
         raise AppError("asset_storage_failed", "素材保存失败", 500) from None
 
     clean_title = (title or "").strip()[:200] or PurePosixPath(filename).stem[:200] or "素材"
@@ -1454,9 +1471,11 @@ async def list_assets(
     if kind:
         conditions.append(Asset.kind == kind)
     if tag and tag.strip():
-        conditions.append(
-            Asset.id.in_(select(AssetTag.asset_id).where(AssetTag.tag == tag.strip()))
-        )
+        wanted = normalize_tags([tag])
+        if wanted:
+            conditions.append(
+                Asset.id.in_(select(AssetTag.asset_id).where(AssetTag.tag == wanted[0]))
+            )
     if q and q.strip():
         pattern = f"%{_escape_like(q.strip())}%"
         conditions.append(
@@ -1632,7 +1651,7 @@ app.include_router(assets.router, prefix="/api")
 - [ ] **Step 5: 运行测试确认通过**
 
 Run: `cd backend && uv run pytest tests/test_assets_api.py -q`
-Expected: 7 passed
+Expected: 9 passed
 
 - [ ] **Step 6: Ruff**
 
