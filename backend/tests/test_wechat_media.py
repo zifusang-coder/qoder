@@ -83,6 +83,16 @@ class FakeStorage:
         return self.files[relpath]
 
 
+class TrackingStorage(FakeStorage):
+    def __init__(self, files: dict[str, bytes]):
+        super().__init__(files)
+        self.reads: list[str] = []
+
+    def read_bytes(self, project_id: str, relpath: str) -> bytes:
+        self.reads.append(relpath)
+        return super().read_bytes(project_id, relpath)
+
+
 @respx.mock
 async def test_replace_body_images_dedup_and_local():
     html = (
@@ -258,3 +268,44 @@ async def test_replace_body_images_accepts_missing_content_type():
     assert failed == []
     assert upload.call_count == 1
     assert IMG_URL in new_html
+
+
+@respx.mock
+async def test_replace_body_images_uses_preloaded_asset_bytes():
+    route = respx.post(MATERIAL_URL).mock(
+        return_value=Response(200, json={"media_id": "M1", "url": IMG_URL})
+    )
+    ref = "nm-asset:7f4d3c2b-1a09-4b8c-9d7e-6f5a4b3c2d1e"
+    html = f'<p>x</p><img src="{ref}" />'
+    async with httpx.AsyncClient() as client:
+        swapped, failed = await replace_body_images(
+            client,
+            "T0",
+            FakeStorage({}),  # 项目存储里没有该文件
+            "proj",
+            html,
+            asset_bytes={ref: PNG},
+        )
+    assert failed == []
+    assert swapped == f'<p>x</p><img src="{IMG_URL}" />'
+    assert route.call_count == 1
+
+
+@respx.mock
+async def test_replace_body_images_missing_asset_keeps_original():
+    ref = "nm-asset:00000000-0000-4000-8000-000000000000"
+    html = f'<img src="{ref}" />'
+    tracking = TrackingStorage({})
+    async with httpx.AsyncClient() as client:
+        swapped, failed = await replace_body_images(
+            client,
+            "T0",
+            tracking,
+            "proj",
+            html,
+            asset_bytes={},
+        )
+    assert swapped == html
+    assert failed == [ref]
+    # 预加载缺失的素材不得回退项目存储
+    assert tracking.reads == []

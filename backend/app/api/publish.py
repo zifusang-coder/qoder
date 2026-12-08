@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.projects import MediaJobOut, _enqueue_media_job, _media_job_out
 from app.db import get_session
 from app.errors import AppError
+from app.models.asset import Asset
 from app.models.profile import Profile
 from app.models.project import Content, ContentVersion, Project
 from app.models.publish import PlatformAccount, PublishEvent, PublishJob
@@ -30,6 +31,7 @@ from app.publish.registry import (
 )
 from app.publish.state import InvalidTransition
 from app.queue import get_queue
+from app.services.assets import parse_asset_refs
 from app.services.audit import record, record_best_effort
 from app.services.media import create_media_job
 from app.services.precheck import run_precheck
@@ -47,7 +49,7 @@ from app.services.publish import (
 )
 from app.services.review import unresolved_counts
 from app.skills.registry import SkillRegistry, get_registry
-from app.storage import StorageBackend, get_storage
+from app.storage import StorageBackend, StorageError, get_storage
 
 router = APIRouter(prefix="/publish", tags=["publish"])
 
@@ -907,13 +909,38 @@ async def create_wechat_draft(
     html = render_wechat_html(version.body, tokens)
     cover_path = version.meta.get("cover") if isinstance(version.meta, dict) else None
 
+    asset_bytes: dict[str, bytes] = {}
+    for asset_id in parse_asset_refs(version.body):
+        asset = (
+            await session.execute(
+                select(Asset).where(
+                    Asset.id == uuid.UUID(asset_id),
+                    Asset.tenant_id == user.tenant_id,
+                    Asset.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if asset is None:
+            continue
+        try:
+            asset_bytes[f"nm-asset:{asset_id}"] = storage.read_asset(
+                user.tenant_id, asset.storage_key
+            )
+        except (StorageError, OSError):
+            continue
+
     adapter = WeChatMPAdapter()
     try:
         creds = load_credential(account, ("app_id", "app_secret"), label="公众号")
         async with httpx.AsyncClient() as client:
             token = await stable_access_token(client, creds)
             html, _failed = await replace_body_images(
-                client, token, storage, str(content.project_id), html
+                client,
+                token,
+                storage,
+                str(content.project_id),
+                html,
+                asset_bytes=asset_bytes,
             )
             if isinstance(cover_path, str) and cover_path:
                 data = storage.read_bytes(str(content.project_id), cover_path)

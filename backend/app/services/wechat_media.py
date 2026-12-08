@@ -157,8 +157,11 @@ async def replace_body_images(
     storage,
     project_id: str,
     html: str,
+    *,
+    asset_bytes: dict[str, bytes] | None = None,
 ) -> tuple[str, list[str]]:
     """把正文 img src 换成公众号图床 URL；失败保留原图并列入未替换。"""
+    prepared = asset_bytes or {}
     sources = [m.group("src") for m in _IMG_SRC_RE.finditer(html)]
     failed: list[str] = []
     cache: dict[str, str] = {}  # sha256 -> wechat url
@@ -167,11 +170,17 @@ async def replace_body_images(
         if src.startswith(("data:", "#")):
             continue
         try:
-            if src.startswith(("http://", "https://")):
+            if src in prepared:
+                data = prepared[src]
+            elif src.startswith(("http://", "https://")):
                 if _remote_source_blocked(src):
                     failed.append(src)
                     continue
                 data = await _download_remote_image(client, src)
+            elif src.startswith("nm-asset:"):
+                # 素材在预加载阶段缺失（已删除/越权）时不回退项目存储
+                failed.append(src)
+                continue
             else:
                 data = storage.read_bytes(project_id, src)
         except Exception:  # noqa: BLE001 - 单图失败不阻断整体

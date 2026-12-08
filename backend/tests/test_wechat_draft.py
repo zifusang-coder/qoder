@@ -302,3 +302,44 @@ async def test_wechat_draft_errcode_returns_502(client, db_session, tmp_path):
         assert stored.external_id == ""
     finally:
         app.dependency_overrides.pop(get_storage, None)
+
+
+@respx.mock
+async def test_wechat_draft_swaps_library_asset_images(client, db_session, tmp_path):
+    from app.main import app
+    from app.models.asset import Asset
+    from app.storage import LocalStorage, get_storage
+
+    storage = LocalStorage(tmp_path)
+    png = b"\x89PNGfake"
+    asset = Asset(
+        tenant_id=DEFAULT_TENANT_ID,
+        kind="image",
+        title="素材图",
+        filename="asset1.png",
+        mime="image/png",
+        size=len(png),
+        checksum="d" * 64,
+        storage_key=storage.save_asset(DEFAULT_TENANT_ID, "asset1.png", png),
+    )
+    db_session.add(asset)
+    await db_session.flush()
+    body = f"# 标题\n\n![素材](nm-asset:{asset.id})\n\n正文"
+    account = await _seed_account(db_session)
+    job = await _seed_job(db_session, account_id=account.id, body=body)
+    content = (
+        await db_session.execute(select(Content).where(Content.id == job.content_id))
+    ).scalar_one()
+    storage.save_bytes(str(content.project_id), COVER_PATH, b"\x89PNGfake")
+
+    app.dependency_overrides[get_storage] = lambda: storage
+    try:
+        material_route, _draft_route = _mock_wechat_ok()
+        resp = await client.post(f"/api/publish/jobs/{job.id}/wechat-draft", json={})
+        assert resp.status_code == 200, resp.text
+        assert material_route.call_count == 2  # 封面 + 正文素材各一次
+        article = json.loads(_draft_requests()[0].request.content)["articles"][0]
+        assert "https://x/1.png" in article["content"]
+        assert "nm-asset:" not in article["content"]
+    finally:
+        app.dependency_overrides.pop(get_storage, None)
