@@ -535,14 +535,14 @@ async def create_version(
     content.current_version = version_no
     if payload.title:
         content.title = payload.title
-    await sync_content_asset_refs(
-        session,
-        tenant_id=user.tenant_id,
-        content_id=content.id,
-        version=version_no,
-        body=payload.body,
-    )
     try:
+        await sync_content_asset_refs(
+            session,
+            tenant_id=user.tenant_id,
+            content_id=content.id,
+            version=version_no,
+            body=payload.body,
+        )
         await session.commit()
     except IntegrityError:
         await session.rollback()
