@@ -2,7 +2,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import type { Asset, BrandColor, BrandFont, BrandKit } from "../assets";
 import { useAuth } from "../auth-context";
-import { ApiError, api } from "../client";
+import { api } from "../client";
+import { errorText } from "../types";
 import AssetPicker from "./AssetPicker";
 
 const MAX_COLORS = 8;
@@ -10,12 +11,6 @@ const FONT_ROLES: [string, string][] = [
   ["title", "标题字体"],
   ["body", "正文字体"],
 ];
-
-function errorText(err: unknown): string {
-  if (err instanceof ApiError && err.message) return err.message;
-  if (err instanceof Error && err.message) return err.message;
-  return "保存失败";
-}
 
 export default function BrandKitPanel() {
   const qc = useQueryClient();
@@ -36,6 +31,7 @@ export default function BrandKitPanel() {
   function patch(next: Partial<BrandKit>) {
     if (!current) return;
     setDraft({ ...current, ...next });
+    setMessage(null);
   }
 
   function setColor(index: number, next: Partial<BrandColor>) {
@@ -52,7 +48,7 @@ export default function BrandKitPanel() {
     const next: BrandFont[] = FONT_ROLES.map(([key]) => {
       const existing =
         current.fonts.find((font) => font.role === key) ??
-        ({ role: key, family: "", fallback: "" } as BrandFont);
+        { role: key, family: "", fallback: "" };
       return key === role ? { ...existing, [field]: value } : existing;
     });
     patch({ fonts: next });
@@ -122,6 +118,11 @@ export default function BrandKitPanel() {
                     选择
                   </button>
                 )}
+                {isAdmin && current.logo_asset_id && (
+                  <button type="button" className="btn-secondary text-xs" onClick={() => patch({ logo_asset_id: null })}>
+                    清除
+                  </button>
+                )}
               </div>
             </div>
             <div className="space-y-1">
@@ -131,6 +132,11 @@ export default function BrandKitPanel() {
                 {isAdmin && (
                   <button type="button" className="btn-secondary text-xs" onClick={() => setPicking("qr")}>
                     选择
+                  </button>
+                )}
+                {isAdmin && current.qr_asset_id && (
+                  <button type="button" className="btn-secondary text-xs" onClick={() => patch({ qr_asset_id: null })}>
+                    清除
                   </button>
                 )}
               </div>

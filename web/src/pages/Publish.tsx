@@ -405,11 +405,15 @@ export default function Publish() {
       const latest = [...versions.items].sort((a, b) => b.version - a.version)[0];
       const raw = latest?.body ?? "";
       const body = await resolvePreviewBody(raw, async (refs) => {
-        const resp = await api<PreviewUrls>("/assets/preview-urls", {
-          method: "POST",
-          body: JSON.stringify({ refs }),
-        });
-        return resp.urls;
+        const merged: Record<string, string> = {};
+        for (let i = 0; i < refs.length; i += 50) {
+          const resp = await api<PreviewUrls>("/assets/preview-urls", {
+            method: "POST",
+            body: JSON.stringify({ refs: refs.slice(i, i + 50) }),
+          });
+          Object.assign(merged, resp.urls);
+        }
+        return merged;
       });
       setPreviewBodies((prev) => ({
         ...prev,

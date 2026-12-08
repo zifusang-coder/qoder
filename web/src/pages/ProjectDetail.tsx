@@ -472,6 +472,7 @@ export default function ProjectDetail() {
               <textarea
                 className="input text-ink-900"
                 rows={10}
+                aria-label="正文"
                 value={body}
                 onChange={(e) => setBody(e.target.value)}
                 placeholder="粘贴或撰写正文"
@@ -488,14 +489,14 @@ export default function ProjectDetail() {
             >
               {createContent.isPending ? "创建中…" : "创建内容"}
             </button>
-            {assetPickerOpen && (
-              <AssetPicker
-                title="插入素材"
-                onPick={handlePickAsset}
-                onClose={() => setAssetPickerOpen(false)}
-              />
-            )}
           </form>
+          )}
+          {assetPickerOpen && (
+            <AssetPicker
+              title="插入素材"
+              onPick={handlePickAsset}
+              onClose={() => setAssetPickerOpen(false)}
+            />
           )}
 
           {canWrite && (

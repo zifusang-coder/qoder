@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ASSET_KIND_LABELS,
   assetsQuery,
@@ -16,11 +16,25 @@ interface Props {
 
 export default function AssetPicker({ title, onPick, onClose }: Props) {
   const [q, setQ] = useState("");
+  const [term, setTerm] = useState("");
   const images = useQuery({
-    queryKey: ["asset-picker", q],
+    queryKey: ["asset-picker", term],
     queryFn: () =>
-      api<AssetList>(assetsQuery({ kind: "image", q, pageSize: 60 })),
+      api<AssetList>(assetsQuery({ kind: "image", q: term, pageSize: 60 })),
   });
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setTerm(q.trim()), 300);
+    return () => window.clearTimeout(timer);
+  }, [q]);
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") onClose();
+    }
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
 
   return (
     <div
@@ -38,6 +52,8 @@ export default function AssetPicker({ title, onPick, onClose }: Props) {
         </div>
         <input
           className="input mb-3"
+          autoFocus
+          aria-label="搜索素材"
           value={q}
           onChange={(e) => setQ(e.target.value)}
           placeholder="搜索素材标题或文件名"
@@ -48,6 +64,11 @@ export default function AssetPicker({ title, onPick, onClose }: Props) {
         )}
         {images.data?.items.length === 0 && (
           <p className="text-sm text-ink-500">还没有图片素材，先去素材库上传</p>
+        )}
+        {images.data && images.data.total > images.data.items.length && (
+          <p className="mb-2 text-xs text-ink-500">
+            仅显示前 {images.data.items.length} 条，输入关键词搜索更多
+          </p>
         )}
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
           {images.data?.items.map((asset) => {
