@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.projects import _content_out
 from app.db import get_session
 from app.errors import AppError
+from app.models.asset import Asset
 from app.models.project import Content, ContentVersion
 from app.models.review import ContentComment, ReviewShare
 from app.models.user import User
@@ -32,7 +33,7 @@ from app.services.review import (
     touch_share,
     verify_file_ref,
 )
-from app.storage import StorageError, StorageNotFound, get_storage
+from app.storage import StorageBackend, StorageError, StorageNotFound, get_storage
 
 router = APIRouter(tags=["review"])
 public_router = APIRouter(prefix="/public/review", tags=["review-public"])
@@ -675,6 +676,7 @@ async def public_file(
     ref: str,
     exp: int,
     sig: str,
+    storage: Annotated[StorageBackend, Depends(get_storage)],
     session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> Response:
     share, _payload = await load_share(session, token)
@@ -692,11 +694,46 @@ async def public_file(
     ).scalar_one_or_none()
     if content is None:
         raise AppError("review_share_not_found", "审稿链接无效", 404)
+
+    if ref.startswith("nm-asset:"):
+        try:
+            asset_id = uuid.UUID(ref[len("nm-asset:") :])
+        except ValueError:
+            raise AppError(
+                "review_file_signature_invalid", "图片链接无效或已过期", 403
+            ) from None
+        asset = (
+            await session.execute(
+                select(Asset).where(
+                    Asset.id == asset_id,
+                    Asset.tenant_id == share.tenant_id,
+                    Asset.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if asset is None:
+            raise AppError("not_found", "图片不存在", 404)
+        try:
+            data = storage.read_asset(asset.tenant_id, asset.storage_key)
+        except StorageNotFound:
+            raise AppError("not_found", "图片不存在", 404) from None
+        except (StorageError, OSError):
+            raise AppError("asset_storage_failed", "图片读取失败", 500) from None
+        return Response(
+            content=data,
+            media_type=asset.mime,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, max-age=900",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
+
     media_type = PUBLIC_IMAGE_TYPES.get(PurePosixPath(ref).suffix.lower())
     if media_type is None:
         raise AppError("unsupported_media_type", "不支持的文件类型", 415)
     try:
-        data = get_storage().read_bytes(str(content.project_id), ref)
+        data = storage.read_bytes(str(content.project_id), ref)
     except StorageNotFound:
         raise AppError("not_found", "图片不存在", 404) from None
     except StorageError:

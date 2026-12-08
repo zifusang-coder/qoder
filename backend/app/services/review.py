@@ -30,7 +30,7 @@ CONTENT_STATUS_FLOW: dict[str, set[str]] = {
 }
 
 _IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\s*\)")
-_SKIP_PREFIXES = ("http://", "https://", "data:", "nm-asset:", "/api/")
+_SKIP_PREFIXES = ("http://", "https://", "data:", "/api/")
 
 
 def build_anchor(body: str, start: int, end: int) -> dict:
