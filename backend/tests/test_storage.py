@@ -103,6 +103,32 @@ def test_default_storage_backend_is_local(tmp_path):
     assert isinstance(storage, LocalStorage)
 
 
+def test_local_storage_saves_and_reads_assets(tmp_path):
+    storage = LocalStorage(tmp_path)
+    key = storage.save_asset("t1", "a1.png", b"png-bytes")
+    assert key == "assets/t1/a1.png"
+    assert (tmp_path / "assets" / "t1" / "a1.png").read_bytes() == b"png-bytes"
+    assert storage.read_asset("t1", key) == b"png-bytes"
+
+
+def test_local_storage_rejects_other_tenant_asset_key(tmp_path):
+    storage = LocalStorage(tmp_path)
+    key = storage.save_asset("t1", "a1.png", b"x")
+    with pytest.raises(StorageError):
+        storage.read_asset("t2", key)
+    with pytest.raises(StorageError):
+        storage.save_asset("t1", "../evil.png", b"x")
+
+
+def test_s3_storage_saves_assets_under_assets_prefix():
+    client = FakeS3()
+    storage = S3Storage(bucket="media", prefix="app", client=client)
+    key = storage.save_asset("t1", "a1.png", b"x")
+    assert key == "assets/t1/a1.png"
+    assert "app/assets/t1/a1.png" in client.objects
+    assert storage.read_asset("t1", key) == b"x"
+
+
 async def test_file_download_endpoint(client, tmp_path):
     from app.main import app
     from app.storage import get_storage

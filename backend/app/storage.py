@@ -10,6 +10,9 @@ from app.config import Settings, get_settings
 # save_bytes 的临时文件命名为 "<name>.<uuid4().hex>.tmp"，只过滤这一种
 _TMP_FILE = re.compile(r"\.[0-9a-f]{32}\.tmp$")
 
+# 素材落在独立的 "assets" 项目命名空间下，文件名必须单段且不含路径分隔符
+_ASSET_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+
 
 class StorageError(ValueError):
     pass
@@ -44,6 +47,20 @@ def _safe_relpath(relpath: str) -> str:
     return "/".join(parts)
 
 
+def _safe_asset_name(name: str) -> str:
+    if not name or ".." in name or not _ASSET_NAME.fullmatch(name):
+        raise StorageError("非法素材文件名")
+    return name
+
+
+def _tenant_asset_relpath(tenant_id: str, storage_key: str) -> str:
+    """把 storage_key 收敛为素材命名空间内的相对路径，越租户/穿越一律拒绝。"""
+    prefix = f"assets/{tenant_id}/"
+    if not storage_key.startswith(prefix):
+        raise StorageError("非法素材路径")
+    return f"{tenant_id}/{_safe_asset_name(storage_key[len(prefix) :])}"
+
+
 class StorageBackend(ABC):
     @abstractmethod
     def save_text(self, project_id: str, relpath: str, text: str) -> str: ...
@@ -59,6 +76,14 @@ class StorageBackend(ABC):
 
     @abstractmethod
     def list_files(self, project_id: str) -> list[str]: ...
+
+    # 素材读写接口刻意不标 @abstractmethod：多处测试替身直接继承本类，
+    # 增加抽象方法会让它们无法实例化；默认实现明确拒绝调用。
+    def save_asset(self, tenant_id: str, name: str, data: bytes) -> str:
+        raise NotImplementedError
+
+    def read_asset(self, tenant_id: str, storage_key: str) -> bytes:
+        raise NotImplementedError
 
 
 class LocalStorage(StorageBackend):
@@ -124,6 +149,18 @@ class LocalStorage(StorageBackend):
             str(p.relative_to(base))
             for p in base.rglob("*")
             if p.is_file() and _TMP_FILE.search(p.name) is None
+        )
+
+    def save_asset(self, tenant_id: str, name: str, data: bytes) -> str:
+        _safe_project_id(tenant_id)
+        _safe_asset_name(name)
+        self.save_bytes("assets", f"{tenant_id}/{name}", data)
+        return f"assets/{tenant_id}/{name}"
+
+    def read_asset(self, tenant_id: str, storage_key: str) -> bytes:
+        _safe_project_id(tenant_id)
+        return self.read_bytes(
+            "assets", _tenant_asset_relpath(tenant_id, storage_key)
         )
 
 
@@ -216,6 +253,18 @@ class S3Storage(StorageBackend):
         except Exception:  # noqa: BLE001 - 客户端异常统一归一化
             raise StorageError("对象存储读取失败") from None
         return sorted(keys)
+
+    def save_asset(self, tenant_id: str, name: str, data: bytes) -> str:
+        _safe_project_id(tenant_id)
+        _safe_asset_name(name)
+        self.save_bytes("assets", f"{tenant_id}/{name}", data)
+        return f"assets/{tenant_id}/{name}"
+
+    def read_asset(self, tenant_id: str, storage_key: str) -> bytes:
+        _safe_project_id(tenant_id)
+        return self.read_bytes(
+            "assets", _tenant_asset_relpath(tenant_id, storage_key)
+        )
 
 
 def _is_not_found(exc: Exception) -> bool:
