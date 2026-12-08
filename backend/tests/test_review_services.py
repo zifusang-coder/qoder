@@ -91,7 +91,7 @@ def test_line_diff_rejects_oversized():
     assert exc.value.status == 422
 
 
-def test_image_refs_skips_remote_and_asset_protocols():
+def test_image_refs_skips_remote_and_internal_protocols():
     body = (
         "![a](images/a.png)\n"
         "![b](https://cdn.example.com/b.png)\n"
@@ -100,7 +100,7 @@ def test_image_refs_skips_remote_and_asset_protocols():
         "![e](data:image/png;base64,xxx)\n"
         "![f](/api/projects/x/files)\n"
     )
-    assert image_refs(body) == ["images/a.png"]
+    assert image_refs(body) == ["images/a.png", "nm-asset:abc"]
 
 
 def test_share_token_roundtrip_and_expiry():
