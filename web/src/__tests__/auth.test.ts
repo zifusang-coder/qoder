@@ -34,6 +34,7 @@ describe("navigation filtering", () => {
       "/profiles",
       "/topics",
       "/projects",
+      "/assets",
       "/calendar",
       "/publish",
       "/distributions",

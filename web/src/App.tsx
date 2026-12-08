@@ -6,6 +6,7 @@ import { getToken } from "./client";
 import Layout from "./components/Layout";
 import Accounts from "./pages/Accounts";
 import Analytics from "./pages/Analytics";
+import Assets from "./pages/Assets";
 import Assistant from "./pages/Assistant";
 import Audit from "./pages/Audit";
 import Billing from "./pages/Billing";
@@ -105,6 +106,7 @@ export default function App() {
           <Route path="/topics" element={<Topics />} />
           <Route path="/projects" element={<Projects />} />
           <Route path="/projects/:id" element={<ProjectDetail />} />
+          <Route path="/assets" element={<Assets />} />
           <Route path="/accounts" element={<Accounts />} />
           <Route path="/calendar" element={<Calendar />} />
           <Route path="/publish" element={<Publish />} />

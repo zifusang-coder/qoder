@@ -32,6 +32,13 @@ const ICONS: Record<NavIconKey, ReactNode> = {
   projects: (
     <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
   ),
+  assets: (
+    <>
+      <rect x="4" y="5" width="16" height="14" rx="2" />
+      <circle cx="9" cy="10" r="1.6" />
+      <path d="M4.5 17l4.5-4 3 2.5 3-3 4.5 4.5" />
+    </>
+  ),
   accounts: (
     <>
       <rect x="4" y="5" width="16" height="14" rx="2" />
