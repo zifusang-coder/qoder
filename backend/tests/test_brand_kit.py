@@ -140,3 +140,21 @@ async def test_logo_must_be_live_tenant_image(client, db_session):
         resp = await client.put("/api/brand-kit", json={"logo_asset_id": str(asset_id)})
         assert resp.status_code == 404
         assert resp.json()["code"] == "asset_not_found"
+
+
+async def test_deleting_asset_clears_brand_kit_refs(client):
+    logo = await _image_asset(client)
+    qr = await _image_asset(client)
+    put = await client.put(
+        "/api/brand-kit",
+        json={"logo_asset_id": logo["id"], "qr_asset_id": qr["id"]},
+    )
+    assert put.status_code == 200
+
+    for asset_id in (logo["id"], qr["id"]):
+        resp = await client.delete(f"/api/assets/{asset_id}")
+        assert resp.status_code == 204
+
+    body = (await client.get("/api/brand-kit")).json()
+    assert body["logo_asset_id"] is None
+    assert body["qr_asset_id"] is None

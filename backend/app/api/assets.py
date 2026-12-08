@@ -380,6 +380,16 @@ async def delete_asset(
 ) -> Response:
     asset = await _owned_asset(session, asset_id, user)
     asset.deleted_at = datetime.now(UTC)
+    kit = (
+        await session.execute(
+            select(BrandKit).where(BrandKit.tenant_id == user.tenant_id)
+        )
+    ).scalar_one_or_none()
+    if kit is not None:
+        if kit.logo_asset_id == asset.id:
+            kit.logo_asset_id = None
+        if kit.qr_asset_id == asset.id:
+            kit.qr_asset_id = None
     await record(
         session,
         tenant_id=user.tenant_id,
