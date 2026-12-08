@@ -2006,6 +2006,7 @@ git commit -m "feat(assets): serve signed, thumbnail and download files"
 ```python
 # backend/tests/test_brand_kit.py
 import uuid
+from datetime import UTC, datetime
 from io import BytesIO
 
 import pytest_asyncio
@@ -2013,6 +2014,7 @@ from PIL import Image
 
 from app.deps import get_current_user
 from app.main import app
+from app.models.asset import Asset
 from app.models.base import DEFAULT_TENANT_ID
 from app.models.user import User
 from app.storage import LocalStorage, get_storage
@@ -2104,6 +2106,41 @@ async def test_viewer_cannot_update_brand_kit(client):
         assert (await client.get("/api/brand-kit")).status_code == 200
     finally:
         app.dependency_overrides[get_current_user] = original
+
+
+async def test_logo_must_be_live_tenant_image(client, db_session):
+    base = {"title": "素材", "filename": "x.png", "size": 1, "source": "upload"}
+    foreign = Asset(
+        tenant_id="other",
+        kind="image",
+        mime="image/png",
+        checksum="a" * 64,
+        storage_key="assets/other/x.png",
+        **base,
+    )
+    document = Asset(
+        tenant_id=DEFAULT_TENANT_ID,
+        kind="pdf",
+        mime="application/pdf",
+        checksum="b" * 64,
+        storage_key="assets/default/d.pdf",
+        **base,
+    )
+    deleted = Asset(
+        tenant_id=DEFAULT_TENANT_ID,
+        kind="image",
+        mime="image/png",
+        checksum="c" * 64,
+        storage_key="assets/default/old.png",
+        deleted_at=datetime.now(UTC),
+        **base,
+    )
+    db_session.add_all([foreign, document, deleted])
+    await db_session.commit()
+    for asset_id in (foreign.id, document.id, deleted.id):
+        resp = await client.put("/api/brand-kit", json={"logo_asset_id": str(asset_id)})
+        assert resp.status_code == 404
+        assert resp.json()["code"] == "asset_not_found"
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -2257,7 +2294,7 @@ app.include_router(brand_kit.router, prefix="/api")
 - [ ] **Step 5: 运行测试确认通过**
 
 Run: `cd backend && uv run pytest tests/test_brand_kit.py -q`
-Expected: 4 passed
+Expected: 5 passed
 
 - [ ] **Step 6: Commit**
 
