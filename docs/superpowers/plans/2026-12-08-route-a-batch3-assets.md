@@ -2590,12 +2590,15 @@ git commit -m "feat(assets): track content references to library assets"
 
 ```python
 # backend/tests/test_review_assets.py
+import uuid
 from io import BytesIO
 
 import pytest_asyncio
 from PIL import Image
 
+from app.deps import get_current_user
 from app.main import app
+from app.models.user import User
 from app.storage import LocalStorage, get_storage
 
 
@@ -2656,6 +2659,61 @@ async def test_public_review_asset_gone_after_soft_delete(client):
     url = page["files"][f"nm-asset:{asset['id']}"]
     assert (await client.delete(f"/api/assets/{asset['id']}")).status_code == 204
     assert (await client.get(url)).status_code == 404
+
+
+async def test_public_review_rejects_foreign_asset(client, tenant_factory):
+    tenant = await tenant_factory(name="外租户")
+    foreign_user = User(
+        id=uuid.uuid4(),
+        tenant_id=tenant.id,
+        email=f"owner-{tenant.slug}@local",
+        password_hash="x",
+        display_name="外租户",
+        role="owner",
+        is_active=True,
+        must_change_password=False,
+        is_platform_admin=False,
+        token_version=0,
+    )
+    original = app.dependency_overrides[get_current_user]
+    app.dependency_overrides[get_current_user] = lambda: foreign_user
+    try:
+        foreign = (
+            await client.post(
+                "/api/assets", files={"file": ("x.png", png(), "image/png")}
+            )
+        ).json()
+    finally:
+        app.dependency_overrides[get_current_user] = original
+    project = (await client.post("/api/projects", json={"title": "外租户素材"})).json()
+    content = (
+        await client.post(
+            f"/api/projects/{project['id']}/contents",
+            json={
+                "platform": "wechat",
+                "title": "待审",
+                "body": f"![封面](nm-asset:{foreign['id']})",
+            },
+        )
+    ).json()
+    share = (
+        await client.post(
+            f"/api/contents/{content['id']}/review-shares",
+            json={"scope": "view", "expires_in_days": 7},
+        )
+    ).json()
+    page = (await client.get(f"/api/public/review/{share['token']}")).json()
+    url = page["files"][f"nm-asset:{foreign['id']}"]
+    assert (await client.get(url)).status_code == 404
+
+
+async def test_public_review_asset_ref_rejects_tampered_signature(client):
+    asset, token, _data = await _review_setup(client)
+    page = (await client.get(f"/api/public/review/{token}")).json()
+    url = page["files"][f"nm-asset:{asset['id']}"]
+    sigless, sig = url.rsplit("sig=", 1)
+    tampered = f"{sigless}sig={'0' * len(sig)}"
+    assert (await client.get(tampered)).status_code == 403
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -2686,7 +2744,7 @@ from app.models.asset import Asset
 from app.storage import StorageBackend
 ```
 
-将 `public_file` 的签名改为注入存储（替换原有的 `get_storage()` 直接调用）：
+将 `public_file` 的签名改为注入存储（替换原有的 `get_storage()` 直接调用）。注意：无默认值的 `Annotated[...]` 形参必须排在带默认值的 `session` 之前，否则是 `SyntaxError`。
 
 ```python
 async def public_file(
@@ -2694,8 +2752,8 @@ async def public_file(
     ref: str,
     exp: int,
     sig: str,
+    storage: Annotated[StorageBackend, Depends(get_storage)],
     session: AsyncSession = Depends(get_session),  # noqa: B008
-    storage: Annotated[StorageBackend, Depends(get_storage)],  # noqa: B008
 ) -> Response:
     share, _payload = await load_share(session, token)
     if not verify_file_ref(share.token_jti, ref, exp, sig):
@@ -2735,8 +2793,8 @@ async def public_file(
             data = storage.read_asset(asset.tenant_id, asset.storage_key)
         except StorageNotFound:
             raise AppError("not_found", "图片不存在", 404) from None
-        except StorageError:
-            raise AppError("invalid_ref", "图片路径不合法", 400) from None
+        except (StorageError, OSError):
+            raise AppError("asset_storage_failed", "图片读取失败", 500) from None
         return Response(
             content=data,
             media_type=asset.mime,
@@ -2770,7 +2828,7 @@ async def public_file(
 - [ ] **Step 5: 运行测试确认通过**
 
 Run: `cd backend && uv run pytest tests/test_review_assets.py tests/test_review_public.py -q`
-Expected: 全部通过
+Expected: 13 passed（test_review_assets 4 + test_review_public 9）
 
 - [ ] **Step 6: Commit**
 
