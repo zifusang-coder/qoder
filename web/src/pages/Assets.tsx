@@ -68,7 +68,7 @@ export default function Assets() {
     mutationFn: () =>
       api<void>(`/assets/${selected}`, { method: "DELETE" }),
     onSuccess: () => {
-      if ((list.data?.items.length ?? 0) <= 1 && page > 1) {
+      if (list.data && list.data.items.length <= 1 && page > 1) {
         setPage((n) => Math.max(1, n - 1));
       }
       setNotice({ kind: "ok", text: "已删除（物理文件保留）" });
@@ -155,13 +155,12 @@ export default function Assets() {
         <h1 className="text-xl font-semibold">素材库</h1>
         <div className="flex items-center gap-2">
           {canWrite && (
-            <label className="btn-primary cursor-pointer focus-within:outline focus-within:outline-2 focus-within:outline-offset-2">
+            <label className="btn-primary cursor-pointer focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-brand-500">
               {uploading > 0 ? `上传中 ${uploading}…` : "上传素材"}
               <input
                 className="sr-only"
                 type="file"
                 multiple
-                aria-label="上传素材"
                 accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,audio/mpeg,application/pdf"
                 onChange={(event) => void uploadFiles(event)}
                 disabled={uploading > 0}
