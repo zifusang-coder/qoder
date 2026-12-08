@@ -654,12 +654,14 @@ from app.services.assets import (
 
 def test_mime_and_kind_lookup():
     assert mime_for_name("a.PNG") == "image/png"
+    assert mime_for_name("a.png ") == "image/png"
     assert mime_for_name("a.svg") is None
     assert kind_for_mime("image/webp") == "image"
     assert kind_for_mime("video/mp4") == "video"
     assert kind_for_mime("audio/mpeg") == "audio"
     assert kind_for_mime("application/pdf") == "doc"
     assert kind_for_mime("text/html") is None
+    assert kind_for_mime(None) is None
 
 
 def test_safe_filename_strips_paths_and_controls():
@@ -676,7 +678,10 @@ def test_normalize_tags_lowercases_dedupes_and_limits():
 
 def test_asset_ref_roundtrip_and_parse():
     value = str(uuid.uuid4())
-    body = f"前言\n![图]({asset_ref(value)})\n![坏](nm-asset:not-a-uuid)"
+    body = (
+        f"前言\n![图]({asset_ref(value)})\n"
+        f"![重复]({asset_ref(value)})\n![坏](nm-asset:not-a-uuid)"
+    )
     assert parse_asset_refs(body) == [value]
 
 
@@ -686,6 +691,9 @@ def test_asset_signature_verifies_and_expires():
     sig = sign_asset_ref(tenant, asset, exp)
     assert verify_asset_ref(tenant, asset, exp, sig)
     assert not verify_asset_ref("t2", asset, exp, sig)
+    assert not verify_asset_ref(tenant, asset, exp + 60, sig)
+    tampered = sig[:-1] + ("0" if sig[-1] != "0" else "1")
+    assert not verify_asset_ref(tenant, asset, exp, tampered)
     assert not verify_asset_ref(tenant, asset, exp, sig, now=datetime.now(UTC) + timedelta(seconds=61))
     url = build_asset_url(tenant, asset, now=datetime(2026, 1, 1, tzinfo=UTC))
     assert url.startswith(f"/api/assets/files/signed?asset={asset}&exp=")
@@ -753,14 +761,16 @@ _FONT_ROLES = {"title", "body"}
 
 
 def mime_for_name(name: str) -> str | None:
-    lowered = (name or "").lower()
+    lowered = (name or "").strip().lower()
     for ext, mime in _EXT_MIME.items():
         if lowered.endswith(ext):
             return mime
     return None
 
 
-def kind_for_mime(mime: str) -> str | None:
+def kind_for_mime(mime: str | None) -> str | None:
+    if not mime:
+        return None
     if mime.startswith("image/"):
         return "image"
     if mime == "video/mp4":
@@ -833,8 +843,8 @@ def verify_asset_ref(
 def build_asset_url(
     tenant_id: str,
     asset_id: str,
-    *,
     ttl: int = SIGNED_URL_TTL,
+    *,
     now: datetime | None = None,
 ) -> str:
     current = now or datetime.now(UTC)
