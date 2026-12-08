@@ -295,7 +295,7 @@
 | 3 | 新表 `assets`、`asset_tags`、`brand_kits`、`content_asset_refs` |
 | 4 | 新表 `wechat_articles`、`wechat_comments`；`platform_accounts.meta` 增加 `publish_mode` / `comment_capability`（JSON 内，无需列迁移） |
 
-约定：全部继承 `TenantScoped`；外键删除策略——内容/素材/文章级联删除其评论与引用；`brand_kits.logo_asset_id` / `qr_asset_id` 外键为 `SET NULL`（仅物理删除触发）；素材软删除时由应用层清空这两个引用，且软删除后素材在所有素材 API 返回 404，不触发文件删除。
+约定：全部继承 `TenantScoped`；外键删除策略——内容/素材/文章级联删除其评论与引用；`brand_kits.logo_asset_id` / `qr_asset_id` 外键为 `SET NULL`（仅物理删除触发）；素材软删除时由应用层清空这两个引用，且软删除后素材在列表/详情/usage/file/download 等接口返回 404（签名文件接口对缺失/已删除素材统一返回 403 `asset_signature_invalid`），不触发文件删除。
 
 ## 7. 接口清单（汇总）
 
