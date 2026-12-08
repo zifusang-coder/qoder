@@ -121,3 +121,20 @@ async def test_cross_tenant_asset_is_404(client, db_session):
     resp = await client.patch(f"/api/assets/{other.id}", json={"title": "hack"})
     assert resp.status_code == 404
     assert resp.json()["code"] == "asset_not_found"
+
+
+async def test_tag_filter_normalizes_case_and_space(client):
+    await upload(client, title="品牌图", tags="Brand")
+    by_tag = (await client.get("/api/assets?tag=BRAND")).json()
+    assert by_tag["total"] == 1
+    assert by_tag["items"][0]["title"] == "品牌图"
+
+
+async def test_ref_usage_returns_contents_and_brand_kit_shape(client):
+    asset = (await upload(client, title="引用图")).json()
+    resp = await client.get(f"/api/assets/{asset['id']}/usage")
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "contents": [],
+        "brand_kit": {"logo": False, "qr": False},
+    }

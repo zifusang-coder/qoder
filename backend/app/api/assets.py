@@ -142,16 +142,16 @@ async def _tags_for(
     return result
 
 
-async def _owned_asset(
-    session: AsyncSession, asset_id: str, user: User, *, include_deleted: bool = False
-) -> Asset:
+async def _owned_asset(session: AsyncSession, asset_id: str, user: User) -> Asset:
     try:
         parsed = uuid.UUID(asset_id)
     except (ValueError, TypeError):
         raise AppError("asset_not_found", "素材不存在", 404) from None
-    query = select(Asset).where(Asset.id == parsed, Asset.tenant_id == user.tenant_id)
-    if not include_deleted:
-        query = query.where(Asset.deleted_at.is_(None))
+    query = select(Asset).where(
+        Asset.id == parsed,
+        Asset.tenant_id == user.tenant_id,
+        Asset.deleted_at.is_(None),
+    )
     row = (await session.execute(query)).scalar_one_or_none()
     if row is None:
         raise AppError("asset_not_found", "素材不存在", 404)
@@ -210,7 +210,7 @@ async def upload_asset(
             if thumb
             else None
         )
-    except StorageError:
+    except (StorageError, OSError):
         raise AppError("asset_storage_failed", "素材保存失败", 500) from None
 
     clean_title = (
@@ -271,9 +271,11 @@ async def list_assets(
     if kind:
         conditions.append(Asset.kind == kind)
     if tag and tag.strip():
-        conditions.append(
-            Asset.id.in_(select(AssetTag.asset_id).where(AssetTag.tag == tag.strip()))
-        )
+        wanted = normalize_tags([tag])
+        if wanted:
+            conditions.append(
+                Asset.id.in_(select(AssetTag.asset_id).where(AssetTag.tag == wanted[0]))
+            )
     if q and q.strip():
         pattern = f"%{_escape_like(q.strip())}%"
         conditions.append(
