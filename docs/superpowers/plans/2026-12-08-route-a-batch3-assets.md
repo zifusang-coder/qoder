@@ -1749,6 +1749,50 @@ async def test_preview_urls_batch_maps_refs(client):
     urls = resp.json()["urls"]
     assert set(urls) == {good}
     assert urls[good].startswith("/api/assets/files/signed?asset=")
+
+
+async def test_preview_urls_scope_to_tenant_and_skip_deleted(client, db_session):
+    live = (await upload(client, title="本租户")).json()
+    foreign = Asset(
+        tenant_id="other",
+        kind="image",
+        title="别人的图",
+        filename="x.png",
+        mime="image/png",
+        size=1,
+        checksum="a" * 64,
+        storage_key="assets/other/x.png",
+    )
+    db_session.add(foreign)
+    await db_session.commit()
+    deleted = (await upload(client, title="待删")).json()
+    await client.delete(f"/api/assets/{deleted['id']}")
+
+    refs = [
+        f"nm-asset:{live['id']}",
+        f"nm-asset:{foreign.id}",
+        f"nm-asset:{deleted['id']}",
+    ]
+    resp = await client.post("/api/assets/preview-urls", json={"refs": refs})
+    assert resp.status_code == 200
+    assert set(resp.json()["urls"]) == {f"nm-asset:{live['id']}"}
+
+
+async def test_file_endpoints_require_login(client):
+    asset = (await upload(client)).json()
+    app.dependency_overrides.pop(get_current_user, None)
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as anon:
+        assert (await anon.get(f"/api/assets/{asset['id']}/file")).status_code == 401
+        assert (
+            await anon.get(f"/api/assets/{asset['id']}/download")
+        ).status_code == 401
+        assert (
+            await anon.post(
+                "/api/assets/preview-urls", json={"refs": ["nm-asset:x"]}
+            )
+        ).status_code == 401
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -1823,9 +1867,9 @@ async def signed_asset_file(
     asset: str,
     exp: int,
     sig: str,
+    storage: Annotated[StorageBackend, Depends(get_storage)],
     thumb: int = Query(default=0, ge=0, le=1),
     session: AsyncSession = Depends(get_session),  # noqa: B008
-    storage: Annotated[StorageBackend, Depends(get_storage)],
 ) -> Response:
     row = await _public_asset(session, asset)
     if not verify_asset_ref(row.tenant_id, str(row.id), exp, sig):
@@ -1843,10 +1887,10 @@ async def signed_asset_file(
 @router.get("/{asset_id}/file")
 async def asset_file(
     asset_id: str,
+    storage: Annotated[StorageBackend, Depends(get_storage)],
     thumb: int = Query(default=0, ge=0, le=1),
     user: User = Depends(viewer_access),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
-    storage: Annotated[StorageBackend, Depends(get_storage)],
 ) -> Response:
     row = await _owned_asset(session, asset_id, user)
     use_thumb = bool(thumb and row.thumb_key)
@@ -1862,21 +1906,21 @@ async def asset_file(
 @router.get("/{asset_id}/download")
 async def download_asset(
     asset_id: str,
+    storage: Annotated[StorageBackend, Depends(get_storage)],
     user: User = Depends(viewer_access),  # noqa: B008
     session: AsyncSession = Depends(get_session),  # noqa: B008
-    storage: Annotated[StorageBackend, Depends(get_storage)],
 ) -> Response:
     row = await _owned_asset(session, asset_id, user)
     try:
         data = storage.read_asset(row.tenant_id, row.storage_key)
     except StorageNotFound:
         raise AppError("asset_not_found", "素材文件不存在", 404) from None
-    except StorageError:
+    except (StorageError, OSError):
         raise AppError("asset_storage_failed", "素材读取失败", 500) from None
     ext = _MIME_EXT.get(row.mime, "")
     header = (
         f'attachment; filename="asset{ext}"; '
-        f"filename*=UTF-8''{quote(row.filename)}"
+        f"filename*=UTF-8''{quote(row.filename, safe='')}"
     )
     return Response(
         content=data,
@@ -1928,7 +1972,7 @@ async def preview_urls(
 - [ ] **Step 4: 运行测试确认通过**
 
 Run: `cd backend && uv run pytest tests/test_assets_api.py -q`
-Expected: 12 passed
+Expected: 16 passed
 
 - [ ] **Step 5: 回归已有审稿文件测试（同用 `get_storage`）**
 
