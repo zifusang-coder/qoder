@@ -309,3 +309,24 @@ async def test_replace_body_images_missing_asset_keeps_original():
     assert failed == [ref]
     # 预加载缺失的素材不得回退项目存储
     assert tracking.reads == []
+
+
+@respx.mock
+async def test_replace_body_images_nm_asset_ref_is_case_insensitive():
+    respx.post(MATERIAL_URL).mock(
+        return_value=Response(200, json={"media_id": "M1", "url": IMG_URL})
+    )
+    canonical = "nm-asset:7f4d3c2b-1a09-4b8c-9d7e-6f5a4b3c2d1e"
+    upper_ref = f"nm-asset:{canonical[len('nm-asset:'):].upper()}"
+    html = f'<img src="{upper_ref}" />'
+    async with httpx.AsyncClient() as client:
+        swapped, failed = await replace_body_images(
+            client,
+            "T0",
+            FakeStorage({}),
+            "proj",
+            html,
+            asset_bytes={canonical: PNG},
+        )
+    assert failed == []
+    assert IMG_URL in swapped

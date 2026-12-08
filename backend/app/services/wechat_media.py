@@ -178,9 +178,12 @@ async def replace_body_images(
                     continue
                 data = await _download_remote_image(client, src)
             elif src.startswith("nm-asset:"):
-                # 素材在预加载阶段缺失（已删除/越权）时不回退项目存储
-                failed.append(src)
-                continue
+                # 预加载键为小写规范 UUID，正文里的大小写可能不同
+                data = prepared.get(f"nm-asset:{src[len('nm-asset:'):].lower()}")
+                if data is None:
+                    # 缺失（已删除/越权）时不回退项目存储
+                    failed.append(src)
+                    continue
             else:
                 data = storage.read_bytes(project_id, src)
         except Exception:  # noqa: BLE001 - 单图失败不阻断整体
