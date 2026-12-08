@@ -3284,6 +3284,17 @@ describe("assetsQuery", () => {
   });
 });
 
+describe("ASSET_KIND_LABELS", () => {
+  it("uses the backend asset kind keys", () => {
+    expect(Object.keys(ASSET_KIND_LABELS).sort()).toEqual([
+      "audio",
+      "doc",
+      "image",
+      "video",
+    ]);
+  });
+});
+
 describe("formatAssetSize", () => {
   it("formats bytes, kilobytes and megabytes", () => {
     expect(formatAssetSize(512)).toBe("512 B");
@@ -3370,7 +3381,7 @@ export const ASSET_KIND_LABELS: Record<string, string> = {
   image: "图片",
   video: "视频",
   audio: "音频",
-  document: "文档",
+  doc: "文档",
 };
 
 export function assetRef(id: string): string {
@@ -3430,7 +3441,7 @@ export function formatAssetSize(size: number): string {
 - [ ] **Step 4: 运行纯函数测试确认通过**
 
 Run: `cd web && npx vitest run src/__tests__/assets.test.ts`
-Expected: 10 passed
+Expected: 11 passed
 
 - [ ] **Step 5: 实现素材库页面 `web/src/pages/Assets.tsx`**
 
@@ -3805,6 +3816,11 @@ Expected: 全部测试通过、`tsc` 与 vite 构建成功
 git add web/src/assets.ts web/src/pages/Assets.tsx web/src/__tests__/assets.test.ts web/src/auth.ts web/src/components/NavIcon.tsx web/src/App.tsx
 git commit -m "feat(assets): add library page, nav entry and reference helpers"
 ```
+
+**实施修正（已落地，见 ledger Task 11）：**
+- `ASSET_KIND_LABELS` 的文档键必须是 `doc`（后端 `ASSET_KINDS`），否则类型筛选 400、文档素材显示原始键；已加回归测试。
+- `web/src/__tests__/auth.test.ts` 的 viewer 导航精确列表需补 `"/assets"`（导航项的必然结果，第 7 个文件）。
+- 页面细化：删除确认在 `refs` 未就绪时显示“引用数量尚未确认”并禁用确认（错误后允许）；详情面板保存所选素材快照以在筛选/翻页后保留编辑；删除当页最后一条时回退页码；下载链接挂载后再 click 且延迟 revoke；复用 `types.ts` 的 `errorText`；上传输入 `sr-only` + `focus-within` 品牌色描边；空态区分“无素材/无匹配”；空白标题前端拒绝；标签分隔符含 `、` `；`。
 
 ---
 
