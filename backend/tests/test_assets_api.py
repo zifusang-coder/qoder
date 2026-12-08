@@ -198,3 +198,45 @@ async def test_preview_urls_batch_maps_refs(client):
     urls = resp.json()["urls"]
     assert set(urls) == {good}
     assert urls[good].startswith("/api/assets/files/signed?asset=")
+
+
+async def test_preview_urls_scope_to_tenant_and_skip_deleted(client, db_session):
+    live = (await upload(client, title="本租户")).json()
+    foreign = Asset(
+        tenant_id="other",
+        kind="image",
+        title="别人的图",
+        filename="x.png",
+        mime="image/png",
+        size=1,
+        checksum="a" * 64,
+        storage_key="assets/other/x.png",
+    )
+    db_session.add(foreign)
+    await db_session.commit()
+    deleted = (await upload(client, title="待删")).json()
+    await client.delete(f"/api/assets/{deleted['id']}")
+
+    refs = [
+        f"nm-asset:{live['id']}",
+        f"nm-asset:{foreign.id}",
+        f"nm-asset:{deleted['id']}",
+    ]
+    resp = await client.post("/api/assets/preview-urls", json={"refs": refs})
+    assert resp.status_code == 200
+    assert set(resp.json()["urls"]) == {f"nm-asset:{live['id']}"}
+
+
+async def test_file_endpoints_require_login(client):
+    asset = (await upload(client)).json()
+    app.dependency_overrides.pop(get_current_user, None)
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as anon:
+        assert (await anon.get(f"/api/assets/{asset['id']}/file")).status_code == 401
+        assert (
+            await anon.get(f"/api/assets/{asset['id']}/download")
+        ).status_code == 401
+        assert (
+            await anon.post("/api/assets/preview-urls", json={"refs": ["nm-asset:x"]})
+        ).status_code == 401

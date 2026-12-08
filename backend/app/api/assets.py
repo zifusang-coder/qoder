@@ -480,7 +480,7 @@ def _file_response(
         data = storage.read_asset(tenant_id, storage_key)
     except StorageNotFound:
         raise AppError("asset_not_found", "素材文件不存在", 404) from None
-    except StorageError:
+    except (StorageError, OSError):
         raise AppError("asset_storage_failed", "素材读取失败", 500) from None
     return Response(
         content=data,
@@ -545,11 +545,12 @@ async def download_asset(
         data = storage.read_asset(row.tenant_id, row.storage_key)
     except StorageNotFound:
         raise AppError("asset_not_found", "素材文件不存在", 404) from None
-    except StorageError:
+    except (StorageError, OSError):
         raise AppError("asset_storage_failed", "素材读取失败", 500) from None
     ext = _MIME_EXT.get(row.mime, "")
     header = (
-        f"attachment; filename=\"asset{ext}\"; filename*=UTF-8''{quote(row.filename)}"
+        f'attachment; filename="asset{ext}"; '
+        f"filename*=UTF-8''{quote(row.filename, safe='')}"
     )
     return Response(
         content=data,
