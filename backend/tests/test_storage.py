@@ -114,8 +114,10 @@ def test_local_storage_saves_and_reads_assets(tmp_path):
 def test_local_storage_rejects_other_tenant_asset_key(tmp_path):
     storage = LocalStorage(tmp_path)
     key = storage.save_asset("t1", "a1.png", b"x")
-    with pytest.raises(StorageError):
+    with pytest.raises(StorageError, match="非法素材路径"):
         storage.read_asset("t2", key)
+    with pytest.raises(StorageError, match="非法素材路径"):
+        storage.read_asset("t1", "projects/t1/a1.png")
     with pytest.raises(StorageError):
         storage.save_asset("t1", "../evil.png", b"x")
 
@@ -127,6 +129,10 @@ def test_s3_storage_saves_assets_under_assets_prefix():
     assert key == "assets/t1/a1.png"
     assert "app/assets/t1/a1.png" in client.objects
     assert storage.read_asset("t1", key) == b"x"
+    with pytest.raises(StorageError, match="非法素材路径"):
+        storage.read_asset("t2", key)
+    with pytest.raises(StorageError, match="非法素材路径"):
+        storage.read_asset("t1", "projects/t1/a1.png")
 
 
 async def test_file_download_endpoint(client, tmp_path):
