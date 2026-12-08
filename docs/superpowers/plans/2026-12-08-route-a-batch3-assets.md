@@ -2846,14 +2846,24 @@ git commit -m "feat(assets): serve library images in public review links"
 - Test: `backend/tests/test_wechat_draft.py`
 
 **Interfaces:**
-- Consumes: Task 3 `parse_asset_refs(body) -> list[uuid.UUID]`；Task 2 `read_asset(tenant_id, storage_key)`；Task 1 `Asset` 模型。
+- Consumes: Task 3 `parse_asset_refs(body) -> list[str]`（返回小写规范 UUID 字符串）；Task 2 `read_asset(tenant_id, storage_key)`；Task 1 `Asset` 模型。
 - Produces: `replace_body_images(client, token, storage, project_id, html, *, asset_bytes: dict[str, bytes] | None = None)`；`create_wechat_draft` 在渲染后预加载 `nm-asset:` 素材字节并传入，草稿正文不再出现 `nm-asset:`。
 
 - [ ] **Step 1: 写失败测试**
 
-在 `backend/tests/test_wechat_media.py` 末尾追加：
+在 `backend/tests/test_wechat_media.py` 末尾追加（`TrackingStorage` 记录 `read_bytes` 调用，用于证明缺失素材不会回退项目存储）：
 
 ```python
+class TrackingStorage(FakeStorage):
+    def __init__(self, files):
+        super().__init__(files)
+        self.reads = []
+
+    def read_bytes(self, project_id: str, relpath: str) -> bytes:
+        self.reads.append(relpath)
+        return super().read_bytes(project_id, relpath)
+
+
 @respx.mock
 async def test_replace_body_images_uses_preloaded_asset_bytes():
     route = respx.post(MATERIAL_URL).mock(
@@ -2879,6 +2889,30 @@ async def test_replace_body_images_uses_preloaded_asset_bytes():
 async def test_replace_body_images_missing_asset_keeps_original():
     ref = "nm-asset:00000000-0000-4000-8000-000000000000"
     html = f'<img src="{ref}" />'
+    tracking = TrackingStorage({})
+    async with httpx.AsyncClient() as client:
+        swapped, failed = await replace_body_images(
+            client,
+            "T0",
+            tracking,
+            "proj",
+            html,
+            asset_bytes={},
+        )
+    assert swapped == html
+    assert failed == [ref]
+    # 预加载缺失的素材不得回退项目存储
+    assert tracking.reads == []
+
+
+@respx.mock
+async def test_replace_body_images_nm_asset_ref_is_case_insensitive():
+    respx.post(MATERIAL_URL).mock(
+        return_value=Response(200, json={"media_id": "M1", "url": IMG_URL})
+    )
+    canonical = "nm-asset:7f4d3c2b-1a09-4b8c-9d7e-6f5a4b3c2d1e"
+    upper_ref = f"nm-asset:{canonical[len('nm-asset:'):].upper()}"
+    html = f'<img src="{upper_ref}" />'
     async with httpx.AsyncClient() as client:
         swapped, failed = await replace_body_images(
             client,
@@ -2886,15 +2920,16 @@ async def test_replace_body_images_missing_asset_keeps_original():
             FakeStorage({}),
             "proj",
             html,
-            asset_bytes={},
+            asset_bytes={canonical: PNG},
         )
-    assert swapped == html
-    assert failed == [ref]
+    assert failed == []
+    assert IMG_URL in swapped
 ```
 
-在 `backend/tests/test_wechat_draft.py` 末尾追加（复用文件内 `_seed_account` / `_seed_job` / `_mock_wechat_ok` / `_draft_requests`）：
+在 `backend/tests/test_wechat_draft.py` 末尾追加（复用文件内 `_seed_account` / `_seed_job` / `_mock_wechat_ok` / `_draft_requests`；`TOKEN_URL` / `DRAFT_URL` / `MATERIAL_URL` / `Response` 文件顶部已导入）：
 
 ```python
+@respx.mock
 async def test_wechat_draft_swaps_library_asset_images(client, db_session, tmp_path):
     from app.main import app
     from app.models.asset import Asset
@@ -2924,13 +2959,114 @@ async def test_wechat_draft_swaps_library_asset_images(client, db_session, tmp_p
 
     app.dependency_overrides[get_storage] = lambda: storage
     try:
+        respx.post(TOKEN_URL).mock(
+            return_value=Response(200, json={"access_token": "T0"})
+        )
+        # 正文素材先上传，封面上传在后
+        material_route = respx.post(MATERIAL_URL).mock(
+            side_effect=[
+                Response(200, json={"media_id": "M1", "url": "https://x/asset.png"}),
+                Response(200, json={"media_id": "THUMB", "url": "https://x/cover.png"}),
+            ]
+        )
+        respx.post(DRAFT_URL).mock(
+            return_value=Response(200, json={"media_id": "DRAFT1"})
+        )
+        resp = await client.post(f"/api/publish/jobs/{job.id}/wechat-draft", json={})
+        assert resp.status_code == 200, resp.text
+        assert material_route.call_count == 2  # 正文素材 + 封面各一次
+        article = json.loads(_draft_requests()[0].request.content)["articles"][0]
+        assert "https://x/asset.png" in article["content"]
+        assert "https://x/cover.png" not in article["content"]
+        assert "nm-asset:" not in article["content"]
+    finally:
+        app.dependency_overrides.pop(get_storage, None)
+
+
+@respx.mock
+async def test_wechat_draft_skips_deleted_asset_images(client, db_session, tmp_path):
+    from datetime import UTC, datetime
+
+    from app.main import app
+    from app.models.asset import Asset
+    from app.storage import LocalStorage, get_storage
+
+    storage = LocalStorage(tmp_path)
+    png = b"\x89PNGfake"
+    asset = Asset(
+        tenant_id=DEFAULT_TENANT_ID,
+        kind="image",
+        title="已删素材",
+        filename="gone.png",
+        mime="image/png",
+        size=len(png),
+        checksum="e" * 64,
+        storage_key=storage.save_asset(DEFAULT_TENANT_ID, "gone.png", png),
+        deleted_at=datetime.now(UTC),
+    )
+    db_session.add(asset)
+    await db_session.flush()
+    body = f"# 标题\n\n![素材](nm-asset:{asset.id})\n\n正文"
+    account = await _seed_account(db_session)
+    job = await _seed_job(db_session, account_id=account.id, body=body)
+    content = (
+        await db_session.execute(select(Content).where(Content.id == job.content_id))
+    ).scalar_one()
+    storage.save_bytes(str(content.project_id), COVER_PATH, b"\x89PNGfake")
+
+    app.dependency_overrides[get_storage] = lambda: storage
+    try:
         material_route, _draft_route = _mock_wechat_ok()
         resp = await client.post(f"/api/publish/jobs/{job.id}/wechat-draft", json={})
         assert resp.status_code == 200, resp.text
-        assert material_route.call_count == 2  # 封面 + 正文素材各一次
+        assert material_route.call_count == 1  # 仅封面，软删素材未上传
         article = json.loads(_draft_requests()[0].request.content)["articles"][0]
-        assert "https://x/1.png" in article["content"]
-        assert "nm-asset:" not in article["content"]
+        assert "nm-asset:" in article["content"]
+    finally:
+        app.dependency_overrides.pop(get_storage, None)
+
+
+@respx.mock
+async def test_wechat_draft_ignores_foreign_tenant_asset(client, db_session, tmp_path):
+    from app.main import app
+    from app.models.asset import Asset
+    from app.storage import LocalStorage, get_storage
+
+    class _LooseStorage(LocalStorage):
+        # 绕过 assets/<tenant>/ 前缀校验：没有租户过滤时这里会读出字节
+        def read_asset(self, tenant_id: str, storage_key: str) -> bytes:
+            return b"\x89PNGfake"
+
+    storage = _LooseStorage(tmp_path)
+    png = b"\x89PNGfake"
+    foreign = Asset(
+        tenant_id="tenant-b",
+        kind="image",
+        title="外租户素材",
+        filename="foreign.png",
+        mime="image/png",
+        size=len(png),
+        checksum="f" * 64,
+        storage_key="assets/tenant-b/foreign.png",
+    )
+    db_session.add(foreign)
+    await db_session.flush()
+    body = f"# 标题\n\n![素材](nm-asset:{foreign.id})\n\n正文"
+    account = await _seed_account(db_session)
+    job = await _seed_job(db_session, account_id=account.id, body=body)
+    content = (
+        await db_session.execute(select(Content).where(Content.id == job.content_id))
+    ).scalar_one()
+    storage.save_bytes(str(content.project_id), COVER_PATH, b"\x89PNGfake")
+
+    app.dependency_overrides[get_storage] = lambda: storage
+    try:
+        material_route, _draft_route = _mock_wechat_ok()
+        resp = await client.post(f"/api/publish/jobs/{job.id}/wechat-draft", json={})
+        assert resp.status_code == 200, resp.text
+        assert material_route.call_count == 1  # 仅封面，外租户素材未上传
+        article = json.loads(_draft_requests()[0].request.content)["articles"][0]
+        assert "nm-asset:" in article["content"]
     finally:
         app.dependency_overrides.pop(get_storage, None)
 ```
@@ -2972,9 +3108,12 @@ async def replace_body_images(
                     continue
                 data = await _download_remote_image(client, src)
             elif src.startswith("nm-asset:"):
-                # 素材在预加载阶段缺失（已删除/越权）时不回退项目存储
-                failed.append(src)
-                continue
+                # 预加载键为小写规范 UUID，正文里的大小写可能不同
+                data = prepared.get(f"nm-asset:{src[len('nm-asset:'):].lower()}")
+                if data is None:
+                    # 缺失（已删除/越权）时不回退项目存储
+                    failed.append(src)
+                    continue
             else:
                 data = storage.read_bytes(project_id, src)
         except Exception:  # noqa: BLE001 - 单图失败不阻断整体
@@ -3004,7 +3143,7 @@ from app.storage import StorageBackend, StorageError, get_storage
         asset = (
             await session.execute(
                 select(Asset).where(
-                    Asset.id == asset_id,
+                    Asset.id == uuid.UUID(asset_id),
                     Asset.tenant_id == user.tenant_id,
                     Asset.deleted_at.is_(None),
                 )
@@ -3016,7 +3155,7 @@ from app.storage import StorageBackend, StorageError, get_storage
             asset_bytes[f"nm-asset:{asset_id}"] = storage.read_asset(
                 user.tenant_id, asset.storage_key
             )
-        except StorageError:
+        except (StorageError, OSError):
             continue
 ```
 
@@ -3036,7 +3175,7 @@ from app.storage import StorageBackend, StorageError, get_storage
 - [ ] **Step 5: 运行测试确认通过**
 
 Run: `cd backend && uv run pytest tests/test_wechat_media.py tests/test_wechat_draft.py -q`
-Expected: 全部通过（wechat_media 12 passed，draft 用例新增 1 个全部通过）
+Expected: 26 passed（wechat_media 14 + draft 12）
 
 - [ ] **Step 6: Ruff 与提交**
 
