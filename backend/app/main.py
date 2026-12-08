@@ -13,6 +13,7 @@ from app.api import (
     agent_team,
     analytics,
     api_keys,
+    assets,
     audit,
     auth,
     billing,
@@ -101,6 +102,7 @@ app.include_router(auth.router, prefix="/api")
 app.include_router(accounts.router, prefix="/api")
 app.include_router(agent.router, prefix="/api")
 app.include_router(agent_team.router, prefix="/api")
+app.include_router(assets.router, prefix="/api")
 app.include_router(analytics.router, prefix="/api")
 app.include_router(api_keys.router, prefix="/api")
 app.include_router(calendar.router, prefix="/api")

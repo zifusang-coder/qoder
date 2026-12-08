@@ -1,0 +1,123 @@
+from io import BytesIO
+
+import pytest_asyncio
+from PIL import Image
+
+from app.main import app
+from app.models.asset import Asset
+from app.services.assets import MAX_ASSET_BYTES
+from app.storage import LocalStorage, get_storage
+
+
+def png(size=(4, 3)) -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", size, (200, 30, 90)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+@pytest_asyncio.fixture(autouse=True)
+def asset_storage(tmp_path):
+    storage = LocalStorage(tmp_path / "storage")
+    app.dependency_overrides[get_storage] = lambda: storage
+    yield storage
+    app.dependency_overrides.pop(get_storage, None)
+
+
+async def upload(client, *, filename="cover.png", data=None, **fields):
+    return await client.post(
+        "/api/assets",
+        files={"file": (filename, data if data is not None else png(), "image/png")},
+        data=fields,
+    )
+
+
+async def test_upload_image_returns_tags_and_signed_preview(client):
+    resp = await upload(client, title="封面", tags="封面, 首图")
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["kind"] == "image"
+    assert (body["width"], body["height"]) == (4, 3)
+    assert body["tags"] == ["封面", "首图"]
+    assert body["preview_url"].startswith("/api/assets/files/signed?asset=")
+    assert body["thumb_url"].endswith("thumb=1")
+
+
+async def test_upload_rejects_oversize_and_unsupported(client):
+    too_big = await upload(
+        client, filename="big.png", data=b"0" * (MAX_ASSET_BYTES + 1)
+    )
+    assert too_big.status_code == 413
+    assert too_big.json()["code"] == "asset_too_large"
+
+    svg = await upload(client, filename="cover.svg", data=b"<svg/>")
+    assert svg.status_code == 415
+    assert svg.json()["code"] == "asset_type_unsupported"
+
+    fake = await upload(client, filename="fake.png", data=b"not-an-image")
+    assert fake.status_code == 415
+
+
+async def test_list_filters_by_tag_query_and_kind(client):
+    await upload(client, title="产品图", tags="产品")
+    await upload(client, title="活动图", tags="活动")
+
+    by_tag = (await client.get("/api/assets?tag=产品")).json()
+    assert by_tag["total"] == 1
+    assert by_tag["items"][0]["title"] == "产品图"
+
+    by_q = (await client.get("/api/assets?q=活动")).json()
+    assert by_q["total"] == 1
+
+    no_video = (await client.get("/api/assets?kind=video")).json()
+    assert no_video["total"] == 0
+
+    everything = (await client.get("/api/assets")).json()
+    assert everything["total"] == 2
+    assert everything["page_size"] == 24
+
+
+async def test_patch_updates_title_and_tags(client):
+    asset = (await upload(client, title="旧标题", tags="a")).json()
+    resp = await client.patch(
+        f"/api/assets/{asset['id']}", json={"title": "新标题", "tags": ["A", "a", "B"]}
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["title"] == "新标题"
+    assert body["tags"] == ["a", "b"]
+
+
+async def test_soft_delete_hides_asset(client):
+    asset = (await upload(client, title="待删")).json()
+    assert (await client.delete(f"/api/assets/{asset['id']}")).status_code == 204
+    assert (await client.get("/api/assets")).json()["total"] == 0
+    assert (
+        await client.patch(f"/api/assets/{asset['id']}", json={"title": "x"})
+    ).status_code == 404
+
+
+async def test_usage_reports_size_and_kinds(client):
+    await upload(client)
+    await upload(client)
+    usage = (await client.get("/api/assets/usage")).json()
+    assert usage["count"] == 2
+    assert usage["by_kind"] == {"image": 2}
+    assert usage["total_size"] > 0
+
+
+async def test_cross_tenant_asset_is_404(client, db_session):
+    other = Asset(
+        tenant_id="other",
+        kind="image",
+        title="别人的图",
+        filename="x.png",
+        mime="image/png",
+        size=1,
+        checksum="a" * 64,
+        storage_key="assets/other/x.png",
+    )
+    db_session.add(other)
+    await db_session.commit()
+    resp = await client.patch(f"/api/assets/{other.id}", json={"title": "hack"})
+    assert resp.status_code == 404
+    assert resp.json()["code"] == "asset_not_found"
