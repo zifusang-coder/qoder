@@ -17,6 +17,7 @@ from app.api import (
     audit,
     auth,
     billing,
+    brand_kit,
     calendar,
     chat,
     distributions,
@@ -122,6 +123,7 @@ app.include_router(members.router, prefix="/api")
 app.include_router(notifications.router, prefix="/api")
 app.include_router(tenants.router, prefix="/api")
 app.include_router(billing.router, prefix="/api")
+app.include_router(brand_kit.router, prefix="/api")
 app.include_router(audit.router, prefix="/api")
 app.include_router(settings_api.router, prefix="/api")
 app.include_router(workflows.router, prefix="/api")
