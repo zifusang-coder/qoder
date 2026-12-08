@@ -190,7 +190,7 @@ export default function Assets() {
         </select>
         <input className="input w-36" value={tag} onChange={(e) => { setTag(e.target.value); setPage(1); }} placeholder="标签" />
         <input className="input flex-1" value={q} onChange={(e) => { setQ(e.target.value); setPage(1); }} placeholder="搜索标题或文件名" />
-        <select className="input w-32" value={sort} onChange={(e) => setSort(e.target.value)}>
+        <select className="input w-32" value={sort} onChange={(e) => { setSort(e.target.value); setPage(1); }}>
           <option value="created_desc">最新在前</option>
           <option value="created_asc">最早在前</option>
         </select>
@@ -245,9 +245,11 @@ export default function Assets() {
                     <span key={item} className="rounded-full bg-brand-50 px-2 py-0.5 text-xs text-brand-700">{item}</span>
                   ))}
                 </div>
-                <button type="button" className="btn-secondary w-full text-xs" onClick={() => void copyRef(asset)}>
-                  {copied === asset.id ? "已复制" : "复制引用"}
-                </button>
+                {asset.kind === "image" && (
+                  <button type="button" className="btn-secondary w-full text-xs" onClick={() => void copyRef(asset)}>
+                    {copied === asset.id ? "已复制" : "复制引用"}
+                  </button>
+                )}
               </div>
             </div>
           );
@@ -319,9 +321,11 @@ export default function Assets() {
           </div>
 
           <div className="flex flex-wrap gap-2">
-            <button type="button" className="btn-secondary text-xs" onClick={() => void copyRef(current)}>
-              {copied === current.id ? "已复制" : "复制引用"}
-            </button>
+            {current.kind === "image" && (
+              <button type="button" className="btn-secondary text-xs" onClick={() => void copyRef(current)}>
+                {copied === current.id ? "已复制" : "复制引用"}
+              </button>
+            )}
             <button type="button" className="btn-secondary text-xs" onClick={() => void downloadAsset(current)}>
               下载文件
             </button>

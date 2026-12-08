@@ -17,7 +17,7 @@
 - 上传限制：单文件 20MB（413 `asset_too_large`）；允许 `image/jpeg|png|webp|gif`、`video/mp4`、`audio/mpeg`、`application/pdf`（415 `asset_type_unsupported`）；拒绝 SVG。图片必须用 Pillow 校验真实格式并读取宽高，生成 320px JPEG 缩略图（`.thumb.jpg`）。
 - 引用协议：正文中使用 `![alt](nm-asset:{uuid})`；只解析合法 UUID。版本创建（含初始版本）时写入 `content_asset_refs`，不存在的素材 ID 忽略。
 - 签名 URL：`HMAC-SHA256(sha256(master_key + ":asset-file"), f"{tenant_id}\n{asset_id}\n{exp}")`，TTL 900 秒，`hmac.compare_digest` 校验；公开路径 `GET /api/assets/files/signed?asset=&exp=&sig=`，按素材行所属租户校验签名，不暴露租户信息。
-- 删除语义：`DELETE /assets/{id}` 只写 `deleted_at` 并保留物理文件与 `content_asset_refs`；列表默认排除已删除素材；被引用时前端先查 `usage` 并提示「已有 N 篇内容引用，删除后不再可插入，已发布文章图片不受影响」。
+- 删除语义：`DELETE /assets/{id}` 只写 `deleted_at` 并保留物理文件与 `content_asset_refs`；软删除后该素材在列表、详情、usage、file、download 接口均不可见（404），物理文件保留在存储中；被引用时前端先查 `usage` 并提示「已有 N 篇内容引用，删除后不再可插入，已发布文章图片不受影响」。
 - 审计：`asset.upload` / `asset.update` / `asset.delete` / `brand_kit.update`；detail 只存 kind、size、title 等元数据，不存文件内容。
 - 标签规范化：去首尾空白、转小写、连续空白压成一个空格、≤32 字、去重保序、每素材 ≤20 个。
 - 品牌套件色板 ≤8 色且 `#RRGGBB`；字体角色仅 `title` / `body`。
@@ -4449,7 +4449,7 @@ git commit -m "feat(assets): insert assets into content and preview, add brand k
 ## 品牌套件
 
 - 每租户一条：`logo_asset_id`、`qr_asset_id`、色板（≤8 个 `{name, hex:#RRGGBB}`）、字体（标题/正文，最多 2 项）。
-- Logo/二维码必须是本租户未删除的图片素材；素材删除后外键 `SET NULL`。
+- Logo/二维码必须是本租户未删除的图片素材；软删除素材时由应用层清空 `logo_asset_id` / `qr_asset_id`（`ON DELETE SET NULL` 仅在物理删除素材行时生效）。
 - 设置页「品牌套件」编辑；后续排版模板可引用（批次 4 软依赖）。
 
 ## 前端
@@ -4503,7 +4503,7 @@ Expected: 构建成功
 2. `/assets`：上传一张 PNG 与一个 PDF；确认网格出现、缩略图可显示、PDF 显示类型占位；按类型筛选、标签过滤、搜索标题；查看租户用量统计。
 3. 详情：修改标题与标签并保存；复制引用；打开「被引用位置」为空态。
 4. 项目详情创建内容：点「插入素材」选图片，确认正文追加 `![..](nm-asset:..)`；创建后详情显示引用列表包含该内容。
-5. 素材库删除该素材：确认提示「已有 1 篇内容引用」，确认删除后列表消失、文件仍可下载（软删除）。
+5. 素材库删除该素材：确认提示「已有 1 篇内容引用」，确认删除后列表消失、该素材详情与下载接口返回 404（软删除，物理文件保留在存储中）。
 6. 发布页：为该内容创建公众号任务并展开预览，确认预览图片正常显示（签名 URL 解析）；若无公众号账号，至少验证预览中 `nm-asset:` 已替换为 `/api/assets/files/signed`。
 7. 审稿：创建审稿链接，在无痕窗口打开 `/review/{token}`，确认素材图片可见。
 8. 设置页：选择 Logo/二维码素材、添加两个颜色、填写标题/正文字体并保存；刷新后回显。

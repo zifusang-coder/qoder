@@ -941,7 +941,7 @@ async def create_wechat_draft(
                     "公众号 access_token 获取失败，请检查账号凭据与公众号 IP 白名单",
                     502,
                 ) from exc
-            html, _failed = await replace_body_images(
+            html, failed = await replace_body_images(
                 client,
                 token,
                 storage,
@@ -984,7 +984,10 @@ async def create_wechat_draft(
         actor=user,
         resource_type="publish_job",
         resource_id=str(job.id),
-        detail={"theme": str(payload.theme_id) if payload.theme_id else "builtin"},
+        detail={
+            "theme": str(payload.theme_id) if payload.theme_id else "builtin",
+            "unreplaced": len(failed),
+        },
         request=request,
     )
     await session.refresh(job)

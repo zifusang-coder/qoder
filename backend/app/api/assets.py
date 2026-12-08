@@ -463,21 +463,6 @@ class PreviewUrlsOut(BaseModel):
     urls: dict[str, str]
 
 
-async def _public_asset(session: AsyncSession, asset_id: str) -> Asset:
-    try:
-        parsed = uuid.UUID(asset_id)
-    except (ValueError, TypeError):
-        raise AppError("asset_not_found", "素材不存在", 404) from None
-    row = (
-        await session.execute(
-            select(Asset).where(Asset.id == parsed, Asset.deleted_at.is_(None))
-        )
-    ).scalar_one_or_none()
-    if row is None:
-        raise AppError("asset_not_found", "素材不存在", 404)
-    return row
-
-
 def _file_response(
     storage: StorageBackend,
     tenant_id: str,
@@ -511,8 +496,18 @@ async def signed_asset_file(
     thumb: int = Query(default=0, ge=0, le=1),
     session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> Response:
-    row = await _public_asset(session, asset)
-    if not verify_asset_ref(row.tenant_id, str(row.id), exp, sig):
+    try:
+        parsed = uuid.UUID(asset)
+    except (ValueError, TypeError):
+        raise AppError(
+            "asset_signature_invalid", "素材链接无效或已过期", 403
+        ) from None
+    row = (
+        await session.execute(
+            select(Asset).where(Asset.id == parsed, Asset.deleted_at.is_(None))
+        )
+    ).scalar_one_or_none()
+    if row is None or not verify_asset_ref(row.tenant_id, str(row.id), exp, sig):
         raise AppError("asset_signature_invalid", "素材链接无效或已过期", 403)
     use_thumb = bool(thumb and row.thumb_key)
     return _file_response(

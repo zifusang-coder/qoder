@@ -240,3 +240,24 @@ async def test_file_endpoints_require_login(client):
         assert (
             await anon.post("/api/assets/preview-urls", json={"refs": ["nm-asset:x"]})
         ).status_code == 401
+
+
+async def test_signed_url_hides_existence_for_unknown_malformed_and_deleted(client):
+    unknown = f"/api/assets/files/signed?asset={uuid.uuid4()}&exp=9999999999&sig=00"
+    malformed = "/api/assets/files/signed?asset=not-a-uuid&exp=9999999999&sig=00"
+    asset = (await upload(client)).json()
+    assert (await client.delete(f"/api/assets/{asset['id']}")).status_code == 204
+    deleted = f"/api/assets/files/signed?asset={asset['id']}&exp=9999999999&sig=00"
+    for url in (unknown, malformed, deleted):
+        resp = await client.get(url)
+        assert resp.status_code == 403
+        assert resp.json()["code"] == "asset_signature_invalid"
+        assert resp.json()["message"] == "素材链接无效或已过期"
+
+
+async def test_upload_rejects_decompression_bomb_warning(client, monkeypatch):
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 100)
+    # 12x12 = 144 px: above MAX_IMAGE_PIXELS(100) but <= 2x, so Pillow warns
+    resp = await upload(client, data=png(size=(12, 12)))
+    assert resp.status_code == 415
+    assert resp.json()["code"] == "asset_type_unsupported"

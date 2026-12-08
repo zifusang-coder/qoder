@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import re
 import uuid
+import warnings
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from io import BytesIO
@@ -170,24 +171,27 @@ _IMAGE_FORMATS = {
 
 def inspect_image(data: bytes) -> tuple[int, int, str, bytes]:
     try:
-        with Image.open(BytesIO(data)) as probe:
-            mime = _IMAGE_FORMATS.get((probe.format or "").upper())
-            if mime is None:
-                raise AppError(
-                    "asset_type_unsupported", "仅支持 JPEG/PNG/WebP/GIF 图片", 415
-                )
-            probe.verify()
-        with Image.open(BytesIO(data)) as image:
-            width, height = image.size
-            canvas = image.convert("RGB")
-            canvas.thumbnail((THUMB_SIZE, THUMB_SIZE))
-            thumb = BytesIO()
-            canvas.save(thumb, format="JPEG", quality=85)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(data)) as probe:
+                mime = _IMAGE_FORMATS.get((probe.format or "").upper())
+                if mime is None:
+                    raise AppError(
+                        "asset_type_unsupported", "仅支持 JPEG/PNG/WebP/GIF 图片", 415
+                    )
+                probe.verify()
+            with Image.open(BytesIO(data)) as image:
+                width, height = image.size
+                canvas = image.convert("RGB")
+                canvas.thumbnail((THUMB_SIZE, THUMB_SIZE))
+                thumb = BytesIO()
+                canvas.save(thumb, format="JPEG", quality=85)
     except AppError:
         raise
     except (
         UnidentifiedImageError,
         Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
         OSError,
         SyntaxError,
         ValueError,

@@ -1,9 +1,11 @@
 import json
+import uuid
 
 import respx
 from httpx import Response
 from sqlalchemy import select
 
+from app.models.audit import AuditLog
 from app.models.base import DEFAULT_TENANT_ID
 from app.models.project import Content, ContentVersion, Project
 from app.models.publish import PlatformAccount, PublishJob
@@ -464,5 +466,36 @@ async def test_wechat_draft_ignores_foreign_tenant_asset(client, db_session, tmp
         assert material_route.call_count == 1  # 仅封面，外租户素材未上传
         article = json.loads(_draft_requests()[0].request.content)["articles"][0]
         assert "nm-asset:" in article["content"]
+    finally:
+        app.dependency_overrides.pop(get_storage, None)
+
+
+@respx.mock
+async def test_wechat_draft_audit_records_unreplaced_count(client, db_session, tmp_path):
+    from app.main import app
+    from app.storage import LocalStorage, get_storage
+
+    storage = LocalStorage(tmp_path)
+    account = await _seed_account(db_session)
+    missing = f"nm-asset:{uuid.uuid4()}"
+    job = await _seed_job(
+        db_session, account_id=account.id, body=f"# 标题\n\n![图]({missing})"
+    )
+    content = (
+        await db_session.execute(select(Content).where(Content.id == job.content_id))
+    ).scalar_one()
+    storage.save_bytes(str(content.project_id), COVER_PATH, b"\x89PNGfake")
+    app.dependency_overrides[get_storage] = lambda: storage
+    try:
+        _mock_wechat_ok()
+        resp = await client.post(f"/api/publish/jobs/{job.id}/wechat-draft", json={})
+        assert resp.status_code == 200, resp.text
+        db_session.expire_all()
+        log = (
+            await db_session.execute(
+                select(AuditLog).where(AuditLog.action == "publish.wechat.draft")
+            )
+        ).scalar_one()
+        assert log.detail["unreplaced"] == 1
     finally:
         app.dependency_overrides.pop(get_storage, None)
