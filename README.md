@@ -9,6 +9,7 @@
 | --- | --- |
 | [设计文档](docs/原生AI新媒体运营系统-开发文档.md) | 总体设计与领域模型 |
 | [运维与配置手册](docs/ops.md) | 本地开发、worker、存储、pgvector、媒体、Agent/工作流/团队配置、生产部署、可观测性、测试、备份/恢复与告警 |
+| [素材库](docs/assets-library.md) | 租户级素材、标签检索、引用协议、签名 URL 与品牌套件 |
 | [平台能力矩阵](docs/platforms.md) | 9 个平台的自动发布/手动导出/待接入状态与接入路线 |
 | [技能开发与治理](skills/README.md) | 技能 manifest 约定与新增技能检查清单 |
 | [Phase 0](docs/phase-0-checklist.md) · [Phase 1](docs/phase-1-checklist.md) · [Phase 3](docs/phase-3-checklist.md) | 阶段验收清单 |

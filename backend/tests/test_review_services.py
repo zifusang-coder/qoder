@@ -104,7 +104,7 @@ def test_image_refs_skips_remote_and_internal_protocols():
 
 
 def test_share_token_roundtrip_and_expiry():
-    now = datetime(2026, 12, 6, 8, 0, tzinfo=UTC)
+    now = datetime.now(UTC)
     token = build_share_token(
         jti="j1",
         content_id="c1",
