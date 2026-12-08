@@ -724,7 +724,7 @@ Expected: FAIL（`ModuleNotFoundError`）
 
 ```python
 # backend/app/services/assets.py
-"""素材库纯函数：类型判定、标签规范化、引用解析、签名与品牌套件校验。"""
+"""素材库纯函数：类型判定、标签规范化、引用解析、签名、图片校验与品牌套件校验。"""
 
 import hashlib
 import hmac
@@ -929,18 +929,31 @@ def _png(size=(40, 20)) -> bytes:
     return buf.getvalue()
 
 
+def _bmp() -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", (10, 10), (1, 2, 3)).save(buf, format="BMP")
+    return buf.getvalue()
+
+
 def test_inspect_image_returns_dims_mime_and_jpeg_thumb():
-    width, height, mime, thumb = inspect_image(_png((40, 20)))
-    assert (width, height, mime) == (40, 20, "image/png")
+    width, height, mime, thumb = inspect_image(_png((1024, 512)))
+    assert (width, height, mime) == (1024, 512, "image/png")
     with Image.open(BytesIO(thumb)) as image:
         assert image.format == "JPEG"
-        assert max(image.size) <= THUMB_SIZE
+        assert image.size == (THUMB_SIZE, THUMB_SIZE // 2)
 
 
 def test_inspect_image_rejects_non_image_bytes():
     with pytest.raises(AppError) as err:
         inspect_image(b"not an image")
     assert err.value.code == "asset_type_unsupported"
+
+
+def test_inspect_image_rejects_unsupported_real_format():
+    with pytest.raises(AppError) as err:
+        inspect_image(_bmp())
+    assert err.value.code == "asset_type_unsupported"
+    assert err.value.status == 415
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -986,7 +999,13 @@ def inspect_image(data: bytes) -> tuple[int, int, str, bytes]:
             canvas.save(thumb, format="JPEG", quality=85)
     except AppError:
         raise
-    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
+    except (
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        OSError,
+        SyntaxError,
+        ValueError,
+    ):
         raise AppError("asset_type_unsupported", "图片内容无法识别", 415) from None
     return width, height, mime, thumb.getvalue()
 ```
