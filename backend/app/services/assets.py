@@ -6,6 +6,9 @@ import re
 import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime
+from io import BytesIO
+
+from PIL import Image, UnidentifiedImageError
 
 from app.config import get_settings
 from app.errors import AppError
@@ -155,3 +158,33 @@ def validate_brand_kit(colors, fonts) -> tuple[list[dict], list[dict]]:
             {"role": role, "family": family[:100], "fallback": fallback[:100]}
         )
     return clean_colors, clean_fonts
+
+
+_IMAGE_FORMATS = {
+    "JPEG": "image/jpeg",
+    "PNG": "image/png",
+    "WEBP": "image/webp",
+    "GIF": "image/gif",
+}
+
+
+def inspect_image(data: bytes) -> tuple[int, int, str, bytes]:
+    try:
+        with Image.open(BytesIO(data)) as probe:
+            mime = _IMAGE_FORMATS.get((probe.format or "").upper())
+            if mime is None:
+                raise AppError(
+                    "asset_type_unsupported", "仅支持 JPEG/PNG/WebP/GIF 图片", 415
+                )
+            probe.verify()
+        with Image.open(BytesIO(data)) as image:
+            width, height = image.size
+            canvas = image.convert("RGB")
+            canvas.thumbnail((THUMB_SIZE, THUMB_SIZE))
+            thumb = BytesIO()
+            canvas.save(thumb, format="JPEG", quality=85)
+    except AppError:
+        raise
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError):
+        raise AppError("asset_type_unsupported", "图片内容无法识别", 415) from None
+    return width, height, mime, thumb.getvalue()

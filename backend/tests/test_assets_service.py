@@ -1,12 +1,16 @@
 import uuid
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 
 import pytest
+from PIL import Image
 
 from app.errors import AppError
 from app.services.assets import (
+    THUMB_SIZE,
     asset_ref,
     build_asset_url,
+    inspect_image,
     kind_for_mime,
     mime_for_name,
     normalize_tags,
@@ -81,3 +85,23 @@ def test_validate_brand_kit_rejects_bad_colors_and_fonts():
         validate_brand_kit([], [{"role": "logo", "family": "x"}])
     with pytest.raises(AppError):
         validate_brand_kit([{"name": str(i), "hex": "#000000"} for i in range(9)], [])
+
+
+def _png(size=(40, 20)) -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", size, (10, 20, 30)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_inspect_image_returns_dims_mime_and_jpeg_thumb():
+    width, height, mime, thumb = inspect_image(_png((40, 20)))
+    assert (width, height, mime) == (40, 20, "image/png")
+    with Image.open(BytesIO(thumb)) as image:
+        assert image.format == "JPEG"
+        assert max(image.size) <= THUMB_SIZE
+
+
+def test_inspect_image_rejects_non_image_bytes():
+    with pytest.raises(AppError) as err:
+        inspect_image(b"not an image")
+    assert err.value.code == "asset_type_unsupported"
