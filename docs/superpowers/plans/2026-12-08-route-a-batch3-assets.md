@@ -79,6 +79,7 @@
 - `web/src/App.tsx` — `/assets` 路由
 - `web/src/pages/ProjectDetail.tsx` — 正文插入素材
 - `web/src/pages/Publish.tsx` — 预览解析 `nm-asset:`
+- `web/src/publishPreview.ts` — `resolvePreviewBody` 解析素材引用
 - `web/src/pages/Settings.tsx` — 挂载品牌套件
 - `web/src/types.ts` 不强制改动（素材类型放 `assets.ts`）。
 
@@ -3416,6 +3417,7 @@ git commit -m "feat(assets): add library page, nav entry and reference helpers"
 - Create: `web/src/components/BrandKitPanel.tsx`
 - Modify: `web/src/pages/ProjectDetail.tsx`
 - Modify: `web/src/pages/Publish.tsx`
+- Modify: `web/src/publishPreview.ts`（新增 `resolvePreviewBody`）
 - Modify: `web/src/pages/Settings.tsx`
 - Test: `web/src/__tests__/publishPreview.test.ts`（追加）
 
