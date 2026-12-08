@@ -3,6 +3,7 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from typing import Annotated
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, Query, Request, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
@@ -25,11 +26,13 @@ from app.services.assets import (
     mime_for_name,
     normalize_tags,
     safe_filename,
+    verify_asset_ref,
 )
 from app.services.audit import record
 from app.storage import (
     StorageBackend,
     StorageError,
+    StorageNotFound,
     get_storage,
 )
 
@@ -437,4 +440,159 @@ async def asset_ref_usage(
             "logo": bool(kit and kit.logo_asset_id == asset.id),
             "qr": bool(kit and kit.qr_asset_id == asset.id),
         },
+    )
+
+
+class PreviewRefsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    refs: list[str] = Field(min_length=1, max_length=50)
+
+
+class PreviewUrlsOut(BaseModel):
+    urls: dict[str, str]
+
+
+async def _public_asset(session: AsyncSession, asset_id: str) -> Asset:
+    try:
+        parsed = uuid.UUID(asset_id)
+    except (ValueError, TypeError):
+        raise AppError("asset_not_found", "素材不存在", 404) from None
+    row = (
+        await session.execute(
+            select(Asset).where(Asset.id == parsed, Asset.deleted_at.is_(None))
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise AppError("asset_not_found", "素材不存在", 404)
+    return row
+
+
+def _file_response(
+    storage: StorageBackend,
+    tenant_id: str,
+    storage_key: str,
+    mime: str,
+    *,
+    cache: str,
+) -> Response:
+    try:
+        data = storage.read_asset(tenant_id, storage_key)
+    except StorageNotFound:
+        raise AppError("asset_not_found", "素材文件不存在", 404) from None
+    except StorageError:
+        raise AppError("asset_storage_failed", "素材读取失败", 500) from None
+    return Response(
+        content=data,
+        media_type=mime,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": cache,
+        },
+    )
+
+
+@router.get("/files/signed")
+async def signed_asset_file(
+    asset: str,
+    exp: int,
+    sig: str,
+    storage: Annotated[StorageBackend, Depends(get_storage)],
+    thumb: int = Query(default=0, ge=0, le=1),
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> Response:
+    row = await _public_asset(session, asset)
+    if not verify_asset_ref(row.tenant_id, str(row.id), exp, sig):
+        raise AppError("asset_signature_invalid", "素材链接无效或已过期", 403)
+    use_thumb = bool(thumb and row.thumb_key)
+    return _file_response(
+        storage,
+        row.tenant_id,
+        row.thumb_key if use_thumb else row.storage_key,
+        "image/jpeg" if use_thumb else row.mime,
+        cache="private, max-age=900",
+    )
+
+
+@router.get("/{asset_id}/file")
+async def asset_file(
+    asset_id: str,
+    storage: Annotated[StorageBackend, Depends(get_storage)],
+    thumb: int = Query(default=0, ge=0, le=1),
+    user: User = Depends(viewer_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> Response:
+    row = await _owned_asset(session, asset_id, user)
+    use_thumb = bool(thumb and row.thumb_key)
+    return _file_response(
+        storage,
+        row.tenant_id,
+        row.thumb_key if use_thumb else row.storage_key,
+        "image/jpeg" if use_thumb else row.mime,
+        cache="private, max-age=300",
+    )
+
+
+@router.get("/{asset_id}/download")
+async def download_asset(
+    asset_id: str,
+    storage: Annotated[StorageBackend, Depends(get_storage)],
+    user: User = Depends(viewer_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> Response:
+    row = await _owned_asset(session, asset_id, user)
+    try:
+        data = storage.read_asset(row.tenant_id, row.storage_key)
+    except StorageNotFound:
+        raise AppError("asset_not_found", "素材文件不存在", 404) from None
+    except StorageError:
+        raise AppError("asset_storage_failed", "素材读取失败", 500) from None
+    ext = _MIME_EXT.get(row.mime, "")
+    header = (
+        f"attachment; filename=\"asset{ext}\"; filename*=UTF-8''{quote(row.filename)}"
+    )
+    return Response(
+        content=data,
+        media_type=row.mime,
+        headers={
+            "Content-Disposition": header,
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.post("/preview-urls", response_model=PreviewUrlsOut)
+async def preview_urls(
+    payload: PreviewRefsIn,
+    user: User = Depends(viewer_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> PreviewUrlsOut:
+    wanted: dict[uuid.UUID, str] = {}
+    for ref in payload.refs:
+        raw = ref.removeprefix("nm-asset:")
+        try:
+            parsed = uuid.UUID(raw)
+        except (ValueError, TypeError):
+            continue
+        wanted[parsed] = ref
+    if not wanted:
+        return PreviewUrlsOut(urls={})
+    rows = (
+        (
+            await session.execute(
+                select(Asset).where(
+                    Asset.id.in_(list(wanted)),
+                    Asset.tenant_id == user.tenant_id,
+                    Asset.deleted_at.is_(None),
+                    Asset.kind == "image",
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return PreviewUrlsOut(
+        urls={
+            wanted[row.id]: build_asset_url(row.tenant_id, str(row.id)) for row in rows
+        }
     )

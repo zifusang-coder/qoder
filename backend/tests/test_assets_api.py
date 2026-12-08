@@ -1,8 +1,12 @@
+import uuid
 from io import BytesIO
+from urllib.parse import unquote
 
 import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
 from PIL import Image
 
+from app.deps import get_current_user
 from app.main import app
 from app.models.asset import Asset
 from app.services.assets import MAX_ASSET_BYTES
@@ -138,3 +142,59 @@ async def test_ref_usage_returns_contents_and_brand_kit_shape(client):
         "contents": [],
         "brand_kit": {"logo": False, "qr": False},
     }
+
+
+async def test_signed_preview_url_serves_file_without_login(client):
+    data = png()
+    asset = (await upload(client, data=data)).json()
+    app.dependency_overrides.pop(get_current_user, None)
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as anon:
+        resp = await anon.get(asset["preview_url"])
+    assert resp.status_code == 200
+    assert resp.content == data
+    assert resp.headers["content-type"] == "image/png"
+    assert resp.headers["x-content-type-options"] == "nosniff"
+
+
+async def test_signed_url_rejects_bad_signature_and_expiry(client):
+    asset = (await upload(client)).json()
+    sigless, sig = asset["preview_url"].rsplit("sig=", 1)
+    tampered = f"{sigless}sig={'0' * len(sig)}"
+    assert (await client.get(tampered)).status_code == 403
+
+    expired = f"/api/assets/files/signed?asset={asset['id']}&exp=1&sig=00"
+    assert (await client.get(expired)).status_code == 403
+
+
+async def test_signed_thumb_returns_jpeg(client):
+    asset = (await upload(client)).json()
+    resp = await client.get(asset["thumb_url"])
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/jpeg"
+    assert resp.content.startswith(b"\xff\xd8")
+
+
+async def test_authenticated_file_and_download(client):
+    asset = (await upload(client)).json()
+    served = await client.get(f"/api/assets/{asset['id']}/file")
+    assert served.status_code == 200
+    assert served.headers["content-type"] == "image/png"
+
+    download = await client.get(f"/api/assets/{asset['id']}/download")
+    assert download.status_code == 200
+    disposition = unquote(download.headers["content-disposition"])
+    assert disposition.startswith("attachment;")
+    assert "cover.png" in disposition
+
+
+async def test_preview_urls_batch_maps_refs(client):
+    asset = (await upload(client)).json()
+    good = f"nm-asset:{asset['id']}"
+    missing = f"nm-asset:{uuid.uuid4()}"
+    resp = await client.post("/api/assets/preview-urls", json={"refs": [good, missing]})
+    assert resp.status_code == 200
+    urls = resp.json()["urls"]
+    assert set(urls) == {good}
+    assert urls[good].startswith("/api/assets/files/signed?asset=")
