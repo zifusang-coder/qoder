@@ -35,14 +35,16 @@ _FONT_ROLES = {"title", "body"}
 
 
 def mime_for_name(name: str) -> str | None:
-    lowered = (name or "").lower()
+    lowered = (name or "").strip().lower()
     for ext, mime in _EXT_MIME.items():
         if lowered.endswith(ext):
             return mime
     return None
 
 
-def kind_for_mime(mime: str) -> str | None:
+def kind_for_mime(mime: str | None) -> str | None:
+    if not mime:
+        return None
     if mime.startswith("image/"):
         return "image"
     if mime == "video/mp4":
@@ -115,8 +117,8 @@ def verify_asset_ref(
 def build_asset_url(
     tenant_id: str,
     asset_id: str,
-    *,
     ttl: int = SIGNED_URL_TTL,
+    *,
     now: datetime | None = None,
 ) -> str:
     current = now or datetime.now(UTC)
