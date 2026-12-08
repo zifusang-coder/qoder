@@ -2319,14 +2319,17 @@ git commit -m "feat(assets): add tenant brand kit endpoint"
 ```python
 # backend/tests/test_asset_refs.py
 import uuid
+from datetime import UTC, datetime
 from io import BytesIO
 
 import pytest_asyncio
 from PIL import Image
 from sqlalchemy import func, select
 
+from app.api import projects as projects_api
 from app.main import app
 from app.models.asset import Asset, ContentAssetRef
+from app.models.base import DEFAULT_TENANT_ID
 from app.storage import LocalStorage, get_storage
 
 
@@ -2407,9 +2410,54 @@ async def test_unknown_and_foreign_refs_are_ignored(client, db_session):
     assert count == 0
 
 
+async def test_deleted_asset_ref_is_ignored(client, db_session):
+    deleted = Asset(
+        tenant_id=DEFAULT_TENANT_ID,
+        kind="image",
+        title="已删",
+        filename="old.png",
+        mime="image/png",
+        size=1,
+        checksum="d" * 64,
+        storage_key="assets/default/old.png",
+        deleted_at=datetime.now(UTC),
+    )
+    db_session.add(deleted)
+    await db_session.commit()
+    await _content(client, f"![旧图](nm-asset:{deleted.id})")
+    count = (
+        await db_session.execute(select(func.count()).select_from(ContentAssetRef))
+    ).scalar_one()
+    assert count == 0
+
+
+async def test_version_conflict_with_refs_returns_409(client, db_session, monkeypatch):
+    asset = await _upload(client)
+    content = await _content(client, "初稿")
+
+    async def fake_next_version(session, content_id):
+        return 1
+
+    monkeypatch.setattr(projects_api, "_next_version", fake_next_version)
+    conflict = await client.post(
+        f"/api/contents/{content['id']}/versions",
+        json={"title": "重复版本", "body": f"![封面](nm-asset:{asset['id']})"},
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["code"] == "version_conflict"
+    count = (
+        await db_session.execute(select(func.count()).select_from(ContentAssetRef))
+    ).scalar_one()
+    assert count == 0
+
+
 async def test_content_delete_cascades_refs(client, db_session):
     asset = await _upload(client)
     content = await _content(client, f"![封面](nm-asset:{asset['id']})")
+    before = (
+        await db_session.execute(select(func.count()).select_from(ContentAssetRef))
+    ).scalar_one()
+    assert before == 1
     assert (await client.delete(f"/api/contents/{content['id']}")).status_code == 204
     count = (
         await db_session.execute(select(func.count()).select_from(ContentAssetRef))
@@ -2491,22 +2539,27 @@ from app.services.asset_refs import sync_content_asset_refs
         )
 ```
 
-`create_version` 中，在 `if payload.title:` 分支之后、`try: await session.commit()` 之前插入：
+`create_version` 中，在 `try:` 之内、`await session.commit()` 之前插入（不要放在 `try` 之外：服务内的查询会 flush 未提交的版本行，版本冲突会逃逸成 500 而不是 409）：
 
 ```python
-    await sync_content_asset_refs(
-        session,
-        tenant_id=user.tenant_id,
-        content_id=content.id,
-        version=version_no,
-        body=payload.body,
-    )
+    try:
+        await sync_content_asset_refs(
+            session,
+            tenant_id=user.tenant_id,
+            content_id=content.id,
+            version=version_no,
+            body=payload.body,
+        )
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        raise AppError("version_conflict", "版本冲突，请重试", 409) from None
 ```
 
 - [ ] **Step 5: 运行测试确认通过**
 
 Run: `cd backend && uv run pytest tests/test_asset_refs.py -q`
-Expected: 4 passed
+Expected: 6 passed
 
 - [ ] **Step 6: 回归内容接口**
 
