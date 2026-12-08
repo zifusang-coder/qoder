@@ -109,10 +109,12 @@
 
 ```python
 # backend/tests/test_asset_models.py
-import uuid
+import pytest
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.models.asset import Asset, AssetTag, BrandKit, ContentAssetRef
-from app.models.project import Content, ContentVersion, Project
+from app.models.project import Content, Project
 
 
 async def test_asset_defaults_and_tags(db_session):
@@ -133,9 +135,15 @@ async def test_asset_defaults_and_tags(db_session):
     assert asset.id is not None
     assert asset.source == "upload"
     assert asset.deleted_at is None
+    tag = (
+        await db_session.execute(
+            select(AssetTag).where(AssetTag.asset_id == asset.id)
+        )
+    ).scalar_one()
+    assert tag.tag == "封面"
 
 
-async def test_brand_kit_tenant_unique_and_asset_set_null(db_session):
+async def test_brand_kit_unique_tenant_and_set_null_fk(db_session):
     asset = Asset(
         tenant_id="t1",
         kind="image",
@@ -157,6 +165,17 @@ async def test_brand_kit_tenant_unique_and_asset_set_null(db_session):
     db_session.add(kit)
     await db_session.commit()
     assert kit.colors[0]["hex"] == "#2563eb"
+
+    db_session.add(BrandKit(tenant_id="t1", colors=[], fonts=[]))
+    with pytest.raises(IntegrityError):
+        await db_session.commit()
+    await db_session.rollback()
+
+    for column in (
+        BrandKit.__table__.c.logo_asset_id,
+        BrandKit.__table__.c.qr_asset_id,
+    ):
+        assert next(iter(column.foreign_keys)).ondelete == "SET NULL"
 
 
 async def test_content_asset_ref_cascades_with_content(db_session):
