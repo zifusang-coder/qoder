@@ -29,6 +29,7 @@ from app.models.user import User
 from app.permissions import editor_access, viewer_access
 from app.publish.base import Platform
 from app.queue import get_queue
+from app.services.asset_refs import sync_content_asset_refs
 from app.services.audit import record, record_best_effort
 from app.services.live import snapshot_stream
 from app.services.media import (
@@ -484,6 +485,13 @@ async def create_content(
         )
         session.add(version)
         content.current_version = 1
+        await sync_content_asset_refs(
+            session,
+            tenant_id=user.tenant_id,
+            content_id=content.id,
+            version=1,
+            body=payload.body,
+        )
     await session.commit()
     await session.refresh(content)
     return _content_out(content)
@@ -527,6 +535,13 @@ async def create_version(
     content.current_version = version_no
     if payload.title:
         content.title = payload.title
+    await sync_content_asset_refs(
+        session,
+        tenant_id=user.tenant_id,
+        content_id=content.id,
+        version=version_no,
+        body=payload.body,
+    )
     try:
         await session.commit()
     except IntegrityError:
