@@ -172,6 +172,24 @@ async def test_wechat_draft_endpoint(client, db_session, tmp_path):
 
 
 @respx.mock
+async def test_wechat_draft_token_failure_returns_502(client, db_session):
+    account = await _seed_account(db_session)
+    job = await _seed_job(db_session, account_id=account.id)
+    respx.post(TOKEN_URL).mock(
+        return_value=Response(
+            200,
+            json={"errcode": 40164, "errmsg": "invalid ip 1.2.3.4, not in whitelist"},
+        )
+    )
+
+    resp = await client.post(f"/api/publish/jobs/{job.id}/wechat-draft", json={})
+    assert resp.status_code == 502
+    assert resp.json()["code"] == "publish_failed"
+    assert "1.2.3.4" not in resp.json()["message"]
+    assert _draft_requests() == []
+
+
+@respx.mock
 async def test_wechat_draft_with_theme_tokens(client, db_session, tmp_path):
     from app.main import app
     from app.storage import LocalStorage, get_storage

@@ -852,7 +852,7 @@ async def create_wechat_draft(
     from app.models.wechat import WechatTheme
     from app.publish.wechat import WeChatMPAdapter
     from app.services.wechat_media import replace_body_images, upload_image
-    from app.services.wechat_metrics import stable_access_token
+    from app.services.wechat_metrics import WechatMetricsError, stable_access_token
     from app.services.wechat_render import render_wechat_html
 
     job = await _owned_job(session, job_id, user)
@@ -933,7 +933,14 @@ async def create_wechat_draft(
     try:
         creds = load_credential(account, ("app_id", "app_secret"), label="公众号")
         async with httpx.AsyncClient() as client:
-            token = await stable_access_token(client, creds)
+            try:
+                token = await stable_access_token(client, creds)
+            except WechatMetricsError as exc:
+                raise AppError(
+                    "publish_failed",
+                    "公众号 access_token 获取失败，请检查账号凭据与公众号 IP 白名单",
+                    502,
+                ) from exc
             html, _failed = await replace_body_images(
                 client,
                 token,
