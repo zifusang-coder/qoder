@@ -11,16 +11,11 @@ import {
   type AssetUsage,
 } from "../assets";
 import { useAuth } from "../auth-context";
-import { ApiError, api, fetchBlob } from "../client";
+import { api, fetchBlob } from "../client";
 import EmptyState, { InlineError } from "../components/EmptyState";
+import { errorText } from "../types";
 
 type Notice = { kind: "ok" | "error"; text: string };
-
-function errorText(err: unknown): string {
-  if (err instanceof ApiError && err.message) return err.message;
-  if (err instanceof Error && err.message) return err.message;
-  return "操作失败，请稍后重试";
-}
 
 export default function Assets() {
   const qc = useQueryClient();
@@ -30,13 +25,15 @@ export default function Assets() {
   const [q, setQ] = useState("");
   const [sort, setSort] = useState("created_desc");
   const [page, setPage] = useState(1);
-  const [selected, setSelected] = useState("");
+  const [selectedAsset, setSelectedAsset] = useState<Asset | null>(null);
   const [uploading, setUploading] = useState(0);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [copied, setCopied] = useState("");
   const [confirmDelete, setConfirmDelete] = useState("");
   const [editTitle, setEditTitle] = useState("");
   const [editTags, setEditTags] = useState("");
+
+  const selected = selectedAsset?.id ?? "";
 
   const list = useQuery({
     queryKey: ["assets", kind, tag, q, sort, page],
@@ -58,7 +55,8 @@ export default function Assets() {
         method: "PATCH",
         body: JSON.stringify(payload),
       }),
-    onSuccess: () => {
+    onSuccess: (asset) => {
+      setSelectedAsset(asset);
       setNotice({ kind: "ok", text: "素材信息已保存" });
       qc.invalidateQueries({ queryKey: ["assets"] });
       qc.invalidateQueries({ queryKey: ["asset-refs", selected] });
@@ -70,8 +68,11 @@ export default function Assets() {
     mutationFn: () =>
       api<void>(`/assets/${selected}`, { method: "DELETE" }),
     onSuccess: () => {
+      if ((list.data?.items.length ?? 0) <= 1 && page > 1) {
+        setPage((n) => Math.max(1, n - 1));
+      }
       setNotice({ kind: "ok", text: "已删除（物理文件保留）" });
-      setSelected("");
+      setSelectedAsset(null);
       setConfirmDelete("");
       qc.invalidateQueries({ queryKey: ["assets"] });
       qc.invalidateQueries({ queryKey: ["asset-usage"] });
@@ -79,11 +80,11 @@ export default function Assets() {
     onError: (err) => setNotice({ kind: "error", text: errorText(err) }),
   });
 
-  const current = list.data?.items.find((item) => item.id === selected) ?? null;
+  const current = selectedAsset;
   const usageCount = refs.data?.contents.length ?? 0;
 
   function openDetail(asset: Asset) {
-    setSelected(asset.id);
+    setSelectedAsset(asset);
     setEditTitle(asset.title);
     setEditTags(asset.tags.join(" "));
     setConfirmDelete("");
@@ -136,14 +137,17 @@ export default function Assets() {
       const link = document.createElement("a");
       link.href = url;
       link.download = asset.filename;
+      document.body.appendChild(link);
       link.click();
-      URL.revokeObjectURL(url);
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
     } catch {
       setNotice({ kind: "error", text: "下载失败，请稍后重试" });
     }
   }
 
   const totalPages = Math.max(1, Math.ceil((list.data?.total ?? 0) / (list.data?.page_size || 24)));
+  const hasFilters = Boolean(kind || tag.trim() || q.trim());
 
   return (
     <section className="mx-auto max-w-5xl space-y-4">
@@ -151,12 +155,13 @@ export default function Assets() {
         <h1 className="text-xl font-semibold">素材库</h1>
         <div className="flex items-center gap-2">
           {canWrite && (
-            <label className="btn-primary cursor-pointer">
+            <label className="btn-primary cursor-pointer focus-within:outline focus-within:outline-2 focus-within:outline-offset-2">
               {uploading > 0 ? `上传中 ${uploading}…` : "上传素材"}
               <input
-                className="hidden"
+                className="sr-only"
                 type="file"
                 multiple
+                aria-label="上传素材"
                 accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,audio/mpeg,application/pdf"
                 onChange={(event) => void uploadFiles(event)}
                 disabled={uploading > 0}
@@ -199,9 +204,19 @@ export default function Assets() {
       )}
       {list.isError && <InlineError>{errorText(list.error)}</InlineError>}
       {list.isLoading && <p className="text-sm text-ink-500">加载中…</p>}
-      {list.data?.items.length === 0 && (
-        <EmptyState title="还没有素材" hint="上传图片、视频、音频或 PDF 后可在内容中引用" />
-      )}
+      {list.data?.items.length === 0 &&
+        (hasFilters ? (
+          <EmptyState title="没有匹配的素材" hint="调整筛选条件或清空搜索关键词" />
+        ) : (
+          <EmptyState
+            title="还没有素材"
+            hint={
+              canWrite
+                ? "上传图片、视频、音频或 PDF 后可在内容中引用"
+                : "素材由编辑上传后在这里统一查看与引用"
+            }
+          />
+        ))}
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
         {list.data?.items.map((asset) => {
@@ -252,7 +267,7 @@ export default function Assets() {
         <div className="space-y-3 card p-4">
           <div className="flex items-center justify-between">
             <h2 className="font-medium">素材详情</h2>
-            <button type="button" className="btn-secondary text-xs" onClick={() => setSelected("")}>关闭</button>
+            <button type="button" className="btn-secondary text-xs" onClick={() => setSelectedAsset(null)}>关闭</button>
           </div>
           {current.preview_url && current.kind === "image" && (
             <img className="max-h-64 rounded-lg border border-line object-contain" src={current.preview_url} alt={current.title} />
@@ -267,14 +282,19 @@ export default function Assets() {
               className="space-y-2"
               onSubmit={(event) => {
                 event.preventDefault();
+                const title = editTitle.trim();
+                if (!title) {
+                  setNotice({ kind: "error", text: "标题不能为空" });
+                  return;
+                }
                 update.mutate({
-                  title: editTitle.trim(),
-                  tags: editTags.split(/[\s,，]+/).filter(Boolean).slice(0, 20),
+                  title,
+                  tags: editTags.split(/[\s,，、；;]+/).filter(Boolean).slice(0, 20),
                 });
               }}
             >
               <input className="input" maxLength={200} required value={editTitle} onChange={(e) => setEditTitle(e.target.value)} placeholder="标题" />
-              <input className="input" value={editTags} onChange={(e) => setEditTags(e.target.value)} placeholder="标签，空格或逗号分隔，最多 20 个" />
+              <input className="input" value={editTags} onChange={(e) => setEditTags(e.target.value)} placeholder="标签，空格或标点分隔，最多 20 个" />
               <button className="btn-primary text-xs" disabled={update.isPending}>
                 {update.isPending ? "保存中…" : "保存信息"}
               </button>
@@ -283,8 +303,9 @@ export default function Assets() {
 
           <div className="space-y-1 text-sm">
             <p className="font-medium">被引用位置</p>
-            {refs.isLoading && <p className="text-sm text-ink-500">加载中…</p>}
-            {refs.data && usageCount === 0 && <p className="text-sm text-ink-500">暂无内容引用</p>}
+            {refs.isPending && <p className="text-sm text-ink-500">正在检查引用…</p>}
+            {refs.isError && <InlineError>引用检查失败，请稍后重试</InlineError>}
+            {refs.isSuccess && usageCount === 0 && <p className="text-sm text-ink-500">暂无内容引用</p>}
             {refs.data?.contents.map((item) => (
               <p key={`${item.id}-${item.version}`} className="text-ink-700">
                 {item.title}（第 {item.version} 版）
@@ -314,10 +335,17 @@ export default function Assets() {
           {canWrite && confirmDelete === current.id && (
             <div className="space-y-2">
               <p className="text-sm text-coral-600">
-                已有 {usageCount} 篇内容引用，删除后不再可插入，已发布文章图片不受影响。
+                {refs.isSuccess
+                  ? `已有 ${usageCount} 篇内容引用，删除后不再可插入，已发布文章图片不受影响。`
+                  : "引用数量尚未确认，删除后不再可插入，已发布文章图片不受影响。"}
               </p>
               <div className="flex gap-2">
-                <button type="button" className="btn-primary text-xs" disabled={remove.isPending} onClick={() => remove.mutate()}>
+                <button
+                  type="button"
+                  className="btn-primary text-xs"
+                  disabled={remove.isPending || refs.isPending}
+                  onClick={() => remove.mutate()}
+                >
                   {remove.isPending ? "删除中…" : "确认删除"}
                 </button>
                 <button type="button" className="btn-secondary text-xs" onClick={() => setConfirmDelete("")}>取消</button>

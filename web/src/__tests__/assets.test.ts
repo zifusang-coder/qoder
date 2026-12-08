@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  ASSET_KIND_LABELS,
   assetRef,
   assetsQuery,
   formatAssetSize,
@@ -70,6 +71,17 @@ describe("assetsQuery", () => {
     ).toBe(
       "/assets?kind=image&tag=%E5%B0%81%E9%9D%A2&q=%E5%9B%BE&sort=created_asc&page=2&page_size=12",
     );
+  });
+});
+
+describe("ASSET_KIND_LABELS", () => {
+  it("uses the backend asset kind keys", () => {
+    expect(Object.keys(ASSET_KIND_LABELS).sort()).toEqual([
+      "audio",
+      "doc",
+      "image",
+      "video",
+    ]);
   });
 });
 

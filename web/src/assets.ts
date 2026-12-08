@@ -67,7 +67,7 @@ export const ASSET_KIND_LABELS: Record<string, string> = {
   image: "图片",
   video: "视频",
   audio: "音频",
-  document: "文档",
+  doc: "文档",
 };
 
 export function assetRef(id: string): string {
