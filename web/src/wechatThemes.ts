@@ -7,6 +7,18 @@ export interface WechatThemeTokens {
   codeBg: string;
   imageRadius: string;
   sectionPadding: string;
+  paragraphSpacing: string;
+  firstLineIndent: string;
+  blockquoteStyle: "bar" | "card";
+  dividerStyle: "line" | "dashed" | "none";
+  imageShadow: "none" | "soft";
+  captionFontSize: string;
+  captionColor: string;
+  followGuide: "off" | "on";
+  followGuideText: string;
+  showQr: "off" | "on";
+  showRelatedPosts: "off" | "on";
+  relatedPostsTitle: string;
 }
 
 export type PartialThemeTokens = Partial<WechatThemeTokens>;
@@ -18,7 +30,8 @@ export interface WechatTheme {
 }
 
 // Byte-identical to the former STYLES constants in wechat.ts; any change here
-// alters default 公众号 rendering output.
+// alters default 公众号 rendering output. New tokens default to their former
+// hard-coded behaviour so components stay off and the body output is unchanged.
 export const DEFAULTS: WechatThemeTokens = {
   fontSize: "15px",
   lineHeight: "1.85",
@@ -28,6 +41,18 @@ export const DEFAULTS: WechatThemeTokens = {
   codeBg: "#f3f4f6",
   imageRadius: "8px",
   sectionPadding: "",
+  paragraphSpacing: "16px",
+  firstLineIndent: "0",
+  blockquoteStyle: "bar",
+  dividerStyle: "line",
+  imageShadow: "none",
+  captionFontSize: "",
+  captionColor: "",
+  followGuide: "off",
+  followGuideText: "",
+  showQr: "off",
+  showRelatedPosts: "off",
+  relatedPostsTitle: "往期推荐",
 };
 
 export function resolveTokens(tokens?: PartialThemeTokens): WechatThemeTokens {
