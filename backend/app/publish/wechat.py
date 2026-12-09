@@ -1,3 +1,4 @@
+import asyncio
 import html
 import re
 from typing import TYPE_CHECKING, Any
@@ -23,6 +24,10 @@ configure_http_logging()
 
 TOKEN_URL = "https://api.weixin.qq.com/cgi-bin/stable_token"
 DRAFT_URL = "https://api.weixin.qq.com/cgi-bin/draft/add"
+FREEPUBLISH_SUBMIT_URL = "https://api.weixin.qq.com/cgi-bin/freepublish/submit"
+FREEPUBLISH_GET_URL = "https://api.weixin.qq.com/cgi-bin/freepublish/get"
+PUBLISH_POLL_ATTEMPTS = 5
+PUBLISH_POLL_INTERVAL = 2.0
 TIMEOUT = 15.0
 MAX_TITLE = 64
 MAX_DIGEST = 100
@@ -140,6 +145,52 @@ class WeChatMPAdapter:
             raise PublishError("公众号草稿创建失败：缺少 media_id")
         return media_id
 
+    async def submit_publish(
+        self, client: httpx.AsyncClient, token: str, media_id: str
+    ) -> str:
+        """提交发布（群发）：返回 publish_id，错误只含 errcode/errmsg。"""
+        data = await self._post(
+            client,
+            FREEPUBLISH_SUBMIT_URL,
+            params={"access_token": token},
+            payload={"media_id": media_id},
+        )
+        errcode = data.get("errcode")
+        if errcode:
+            raise PublishError(
+                f"公众号发布提交失败：{errcode} {data.get('errmsg', '')}"
+            )
+        publish_id = data.get("publish_id")
+        if publish_id is None:
+            raise PublishError("公众号发布提交失败：缺少 publish_id")
+        return str(publish_id)
+
+    async def wait_publish(
+        self, client: httpx.AsyncClient, token: str, publish_id: str
+    ) -> dict:
+        """轮询发布状态：publish_status==0 成功；1/2 继续等待，其余视为失败。"""
+        for _ in range(PUBLISH_POLL_ATTEMPTS):
+            data = await self._post(
+                client,
+                FREEPUBLISH_GET_URL,
+                params={"access_token": token},
+                payload={"publish_id": publish_id},
+            )
+            errcode = data.get("errcode")
+            if errcode:
+                raise PublishError(
+                    f"公众号发布状态查询失败：{errcode} {data.get('errmsg', '')}"
+                )
+            status = int(data.get("publish_status") or 0)
+            if status == 0:
+                return data
+            if status not in (1, 2):
+                raise PublishError(
+                    f"公众号发布失败（publish_status={status}），请到公众号后台核实"
+                )
+            await asyncio.sleep(PUBLISH_POLL_INTERVAL)
+        raise PublishError("公众号发布状态确认超时，请到公众号后台核实")
+
     async def publish(
         self,
         *,
@@ -166,4 +217,31 @@ class WeChatMPAdapter:
             thumb_media_id=thumb.strip(),
             account=account,
         )
-        return PublishResult(external_id=media_id)
+        # 默认只进草稿箱；账号显式开启 freepublish 才真正群发
+        if meta.get("publish_mode") != "freepublish":
+            return PublishResult(external_id=media_id)
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            token = await self._token(client, creds)
+            publish_id = await self.submit_publish(client, token, media_id)
+            detail = await self.wait_publish(client, token, publish_id)
+        return PublishResult(
+            external_id=publish_id,
+            url=self._first_article_url(detail),
+            raw={**detail, "publish_id": publish_id, "media_id": media_id},
+        )
+
+    @staticmethod
+    def _first_article_url(detail: dict) -> str:
+        article_detail = detail.get("article_detail")
+        items = (
+            article_detail.get("item")
+            if isinstance(article_detail, dict)
+            else None
+        )
+        if not isinstance(items, list) or not items:
+            return ""
+        first = items[0]
+        if not isinstance(first, dict):
+            return ""
+        url = first.get("article_url")
+        return url if isinstance(url, str) else ""

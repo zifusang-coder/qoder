@@ -16,6 +16,18 @@ from app.services.wechat_render import render_wechat_html
 TOKEN_URL = "https://api.weixin.qq.com/cgi-bin/stable_token"
 DRAFT_URL = "https://api.weixin.qq.com/cgi-bin/draft/add"
 MATERIAL_URL = "https://api.weixin.qq.com/cgi-bin/material/add_material"
+FREEPUBLISH_SUBMIT = "https://api.weixin.qq.com/cgi-bin/freepublish/submit"
+FREEPUBLISH_GET = "https://api.weixin.qq.com/cgi-bin/freepublish/get"
+
+
+class _NoopStorage:
+    """公众号发布适配器当前不读存储；占位实现满足类型即可。"""
+
+    def read_media(self, *args, **kwargs):
+        return b""
+
+    def read_bytes(self, *args, **kwargs):
+        return b""
 
 MARKDOWN = "# 标题\n\n正文段落"
 COVER_PATH = "images/cover.png"
@@ -499,3 +511,227 @@ async def test_wechat_draft_audit_records_unreplaced_count(client, db_session, t
         assert log.detail["unreplaced"] == 1
     finally:
         app.dependency_overrides.pop(get_storage, None)
+
+
+# --- freepublish ------------------------------------------------------------
+
+
+def _freepublish_mocks():
+    respx.post(TOKEN_URL).mock(return_value=Response(200, json={"access_token": "T0"}))
+    respx.post(DRAFT_URL).mock(return_value=Response(200, json={"media_id": "M1"}))
+    submit_route = respx.post(FREEPUBLISH_SUBMIT).mock(
+        return_value=Response(200, json={"publish_id": 1001})
+    )
+    get_route = respx.post(FREEPUBLISH_GET).mock(
+        return_value=Response(
+            200,
+            json={
+                "publish_id": "1001",
+                "publish_status": 0,
+                "article_id": "A1",
+                "article_detail": {
+                    "count": 1,
+                    "item": [{"idx": 1, "article_url": "https://mp/1"}],
+                },
+                "msg_data_id": "MD1",
+            },
+        )
+    )
+    return submit_route, get_route
+
+
+def _content():
+    from app.publish.base import PublishContent
+
+    return PublishContent(
+        project_id=str(uuid.uuid4()), title="标题", body="# 正文", kind="article"
+    )
+
+
+@respx.mock
+async def test_publish_freepublish_returns_publish_info():
+    from app.models.publish import PlatformAccount
+    from app.publish.wechat import WeChatMPAdapter
+
+    account = PlatformAccount(
+        tenant_id=DEFAULT_TENANT_ID,
+        platform="wechat",
+        name="发布号",
+        credential_enc=encrypt_secret(json.dumps(CREDENTIAL)),
+        status="active",
+        meta={"thumb_media_id": "t", "publish_mode": "freepublish"},
+    )
+    submit_route, get_route = _freepublish_mocks()
+    result = await WeChatMPAdapter().publish(
+        account=account, content=_content(), storage=_NoopStorage()
+    )
+    assert result.external_id == "1001"
+    assert result.url == "https://mp/1"
+    assert result.raw["msg_data_id"] == "MD1"
+    assert result.raw["media_id"] == "M1"
+    assert submit_route.call_count == 1
+    assert get_route.call_count == 1
+    assert b'"media_id":"M1"' in submit_route.calls[0].request.content.replace(b" ", b"")
+
+    # 默认 draft 模式不调用发布接口
+    account.meta = {"thumb_media_id": "t"}
+    result = await WeChatMPAdapter().publish(
+        account=account, content=_content(), storage=_NoopStorage()
+    )
+    assert result.external_id == "M1"
+    assert result.url == ""
+    assert submit_route.call_count == 1
+
+
+@respx.mock
+async def test_publish_freepublish_polls_until_success(monkeypatch):
+    from app.models.publish import PlatformAccount
+    from app.publish.wechat import WeChatMPAdapter
+
+    sleeps: list[float] = []
+
+    async def _sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("app.publish.wechat.asyncio.sleep", _sleep)
+    account = PlatformAccount(
+        tenant_id=DEFAULT_TENANT_ID,
+        platform="wechat",
+        name="发布号",
+        credential_enc=encrypt_secret(json.dumps(CREDENTIAL)),
+        status="active",
+        meta={"thumb_media_id": "t", "publish_mode": "freepublish"},
+    )
+    respx.post(TOKEN_URL).mock(return_value=Response(200, json={"access_token": "T0"}))
+    respx.post(DRAFT_URL).mock(return_value=Response(200, json={"media_id": "M1"}))
+    respx.post(FREEPUBLISH_SUBMIT).mock(
+        return_value=Response(200, json={"publish_id": "1002"})
+    )
+    get_route = respx.post(FREEPUBLISH_GET).mock(
+        side_effect=[
+            Response(200, json={"publish_id": "1002", "publish_status": 1}),
+            Response(200, json={"publish_id": "1002", "publish_status": 2}),
+            Response(
+                200,
+                json={
+                    "publish_id": "1002",
+                    "publish_status": 0,
+                    "article_detail": {"item": [{"article_url": "https://mp/2"}]},
+                },
+            ),
+        ]
+    )
+    result = await WeChatMPAdapter().publish(
+        account=account, content=_content(), storage=_NoopStorage()
+    )
+    assert result.external_id == "1002"
+    assert result.url == "https://mp/2"
+    assert get_route.call_count == 3
+    assert sleeps == [2.0, 2.0]
+
+
+@respx.mock
+async def test_publish_freepublish_poll_timeout_raises_sanitized(monkeypatch):
+    import pytest
+
+    from app.models.publish import PlatformAccount
+    from app.publish.base import PublishError
+    from app.publish.wechat import WeChatMPAdapter
+
+    async def _sleep(_seconds):
+        return None
+
+    monkeypatch.setattr("app.publish.wechat.asyncio.sleep", _sleep)
+    account = PlatformAccount(
+        tenant_id=DEFAULT_TENANT_ID,
+        platform="wechat",
+        name="发布号",
+        credential_enc=encrypt_secret(json.dumps(CREDENTIAL)),
+        status="active",
+        meta={"thumb_media_id": "t", "publish_mode": "freepublish"},
+    )
+    respx.post(TOKEN_URL).mock(return_value=Response(200, json={"access_token": "T0"}))
+    respx.post(DRAFT_URL).mock(return_value=Response(200, json={"media_id": "M1"}))
+    respx.post(FREEPUBLISH_SUBMIT).mock(
+        return_value=Response(200, json={"publish_id": "1003"})
+    )
+    get_route = respx.post(FREEPUBLISH_GET).mock(
+        return_value=Response(200, json={"publish_id": "1003", "publish_status": 1})
+    )
+    with pytest.raises(PublishError) as exc:
+        await WeChatMPAdapter().publish(
+            account=account, content=_content(), storage=_NoopStorage()
+        )
+    assert "超时" in str(exc.value)
+    assert "T0" not in str(exc.value)
+    assert "weixin" not in str(exc.value)
+    assert get_route.call_count == 5
+
+
+@respx.mock
+async def test_publish_freepublish_failed_status_raises(monkeypatch):
+    import pytest
+
+    from app.models.publish import PlatformAccount
+    from app.publish.base import PublishError
+    from app.publish.wechat import WeChatMPAdapter
+
+    async def _sleep(_seconds):
+        return None
+
+    monkeypatch.setattr("app.publish.wechat.asyncio.sleep", _sleep)
+    account = PlatformAccount(
+        tenant_id=DEFAULT_TENANT_ID,
+        platform="wechat",
+        name="发布号",
+        credential_enc=encrypt_secret(json.dumps(CREDENTIAL)),
+        status="active",
+        meta={"thumb_media_id": "t", "publish_mode": "freepublish"},
+    )
+    respx.post(TOKEN_URL).mock(return_value=Response(200, json={"access_token": "T0"}))
+    respx.post(DRAFT_URL).mock(return_value=Response(200, json={"media_id": "M1"}))
+    respx.post(FREEPUBLISH_SUBMIT).mock(
+        return_value=Response(200, json={"publish_id": "1004"})
+    )
+    respx.post(FREEPUBLISH_GET).mock(
+        return_value=Response(200, json={"publish_id": "1004", "publish_status": 3})
+    )
+    with pytest.raises(PublishError) as exc:
+        await WeChatMPAdapter().publish(
+            account=account, content=_content(), storage=_NoopStorage()
+        )
+    assert "publish_status=3" in str(exc.value)
+    assert "T0" not in str(exc.value)
+
+
+@respx.mock
+async def test_publish_freepublish_submit_error_raises(monkeypatch):
+    import pytest
+
+    from app.models.publish import PlatformAccount
+    from app.publish.base import PublishError
+    from app.publish.wechat import WeChatMPAdapter
+
+    account = PlatformAccount(
+        tenant_id=DEFAULT_TENANT_ID,
+        platform="wechat",
+        name="发布号",
+        credential_enc=encrypt_secret(json.dumps(CREDENTIAL)),
+        status="active",
+        meta={"thumb_media_id": "t", "publish_mode": "freepublish"},
+    )
+    respx.post(TOKEN_URL).mock(return_value=Response(200, json={"access_token": "T0"}))
+    respx.post(DRAFT_URL).mock(return_value=Response(200, json={"media_id": "M1"}))
+    respx.post(FREEPUBLISH_SUBMIT).mock(
+        return_value=Response(200, json={"errcode": 45009, "errmsg": "limit"})
+    )
+    get_route = respx.post(FREEPUBLISH_GET).mock(
+        return_value=Response(200, json={"publish_status": 0})
+    )
+    with pytest.raises(PublishError) as exc:
+        await WeChatMPAdapter().publish(
+            account=account, content=_content(), storage=_NoopStorage()
+        )
+    assert "45009" in str(exc.value)
+    assert "T0" not in str(exc.value)
+    assert get_route.call_count == 0

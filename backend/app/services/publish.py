@@ -572,6 +572,43 @@ async def execute_job(
         actor=actor,
         fields=succeed_fields,
     )
+    # 群发成功后落文章定位信息（msg_data_id 等），供留言同步使用；
+    # 该落库失败只回滚本次变更，绝不把已成功的发布改判为失败
+    if job.platform == "wechat" and str(
+        (account.meta if isinstance(account.meta, dict) else {}).get("publish_mode")
+        or ""
+    ) == "freepublish":
+        from app.services.audit import record_best_effort
+        from app.services.wechat_articles import record_published_article
+
+        published_id = published.id
+        try:
+            article = await record_published_article(
+                session,
+                job=published,
+                account=account,
+                title=version.title,
+                result=result,
+            )
+            await record_best_effort(
+                session,
+                tenant_id=tenant_id,
+                action="wechat.article.record",
+                actor=actor,
+                resource_type="wechat_article",
+                resource_id=str(article.id),
+                detail={
+                    "publish_id": article.publish_id or "",
+                    "capability": article.comment_capability,
+                },
+                request=None,
+            )
+        except Exception:
+            logger.exception("公众号文章定位信息落库失败 job=%s", published_id)
+            await session.rollback()
+            reloaded = await _reload_job(session, published_id, tenant_id)
+            if reloaded is not None:
+                published = reloaded
     if result.credential_patch:
         published_id = published.id
         try:
