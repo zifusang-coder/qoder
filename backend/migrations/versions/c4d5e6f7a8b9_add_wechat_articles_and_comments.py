@@ -22,7 +22,9 @@ def upgrade() -> None:
         sa.Column("publish_id", sa.String(length=100), nullable=True),
         sa.Column("article_id", sa.String(length=100), nullable=True),
         sa.Column("msg_data_id", sa.String(length=100), nullable=True),
-        sa.Column("article_index", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column(
+            "article_index", sa.Integer(), nullable=False, server_default=sa.text("0")
+        ),
         sa.Column(
             "article_url",
             sa.String(length=1000),
