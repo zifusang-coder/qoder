@@ -144,23 +144,13 @@ export default function PlatformPreview({
   const [showSource, setShowSource] = useState(false);
   const sourceRef = useRef<HTMLTextAreaElement>(null);
   const [themeKey, setThemeKey] = useState("builtin:default");
-  const [customThemes, setCustomThemes] = useState<CustomWechatTheme[]>([]);
-
-  useEffect(() => {
-    if (platform !== "wechat") return;
-    let active = true;
-    // 401/403 等失败场景回落为空列表：仅影响主题选项，不打断预览。
-    api<CustomWechatTheme[]>("/wechat-themes")
-      .then((themes) => {
-        if (active) setCustomThemes(themes ?? []);
-      })
-      .catch(() => {
-        if (active) setCustomThemes([]);
-      });
-    return () => {
-      active = false;
-    };
-  }, [platform]);
+  const customThemesQuery = useQuery({
+    queryKey: ["wechat-themes"],
+    queryFn: () => api<CustomWechatTheme[]>("/wechat-themes"),
+    enabled: platform === "wechat",
+    retry: false,
+  });
+  const customThemes = customThemesQuery.data ?? [];
 
   const canWriteHtml = clipboardWriteSupported({
     isSecureContext: typeof window !== "undefined" && window.isSecureContext,
@@ -387,6 +377,11 @@ export default function PlatformPreview({
                 ))}
               </select>
             </label>
+            {qrWanted && !qrUrl && !qrPreview.isLoading && (
+              <span className="text-xs text-ink-500">
+                未配置二维码，预览不含二维码
+              </span>
+            )}
             {copyState === "copied" && (
               <span className="text-xs text-brand-600">已复制</span>
             )}

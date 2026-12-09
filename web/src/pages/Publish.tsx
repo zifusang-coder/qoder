@@ -319,13 +319,18 @@ export default function Publish() {
   });
 
   const saveTheme = useMutation({
-    mutationFn: ({ job, name }: { job: Job; name: string }) =>
+    mutationFn: ({
+      job,
+      name,
+      tokens,
+    }: {
+      job: Job;
+      name: string;
+      tokens: Record<string, string>;
+    }) =>
       api<CustomWechatTheme>("/wechat-themes", {
         method: "POST",
-        body: JSON.stringify({
-          name,
-          tokens: resolveTokens(themeTokens(draftThemes[job.id] ?? "builtin:default")),
-        }),
+        body: JSON.stringify({ name, tokens }),
       }),
     onSuccess: (_theme, { job, name }) => {
       qc.invalidateQueries({ queryKey: ["wechat-themes"] });
@@ -508,8 +513,20 @@ export default function Publish() {
       });
       return;
     }
+    const key = draftThemes[job.id] ?? "builtin:default";
+    const tokens = themeTokens(key);
+    if (!tokens) {
+      setFeedback({
+        jobId: job.id,
+        kind: "error",
+        text: "主题不存在，请重新选择主题后再另存",
+      });
+      return;
+    }
     setFeedback(null);
-    saveTheme.mutate({ job, name });
+    // Spread into a fresh object so the typed tokens satisfy Record<string, string>
+    // (WechatThemeTokens is an interface and carries no index signature).
+    saveTheme.mutate({ job, name, tokens: { ...resolveTokens(tokens) } });
   }
 
   function cancelJob(job: Job) {

@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { commentCapabilityLabel, metaPayload } from "../pages/Accounts";
+import {
+  commentCapabilityLabel,
+  metaPayload,
+  wechatMetaForm,
+} from "../pages/Accounts";
 import { absoluteAssetUrl } from "../assets";
 import { wechatErrorCodeText } from "../wechatComments";
 
@@ -65,6 +69,31 @@ describe("wechat meta payload", () => {
       publish_mode: "freepublish",
       comment_capability: "available",
     });
+  });
+
+  it("initializes the wechat edit form from stored account meta", () => {
+    const form = wechatMetaForm({
+      thumb_media_id: "t",
+      author: "作者",
+      need_open_comment: 1,
+      only_fans_can_comment: 0,
+      publish_mode: "freepublish",
+      comment_capability: "available",
+      browser_enabled: true,
+      session_expires_at: "2026-12-10T00:00:00Z",
+    });
+    expect(form).toEqual({
+      thumb_media_id: "t",
+      author: "作者",
+      need_open_comment: 1,
+      only_fans_can_comment: 0,
+      publish_mode: "freepublish",
+      comment_capability: "available",
+    });
+  });
+
+  it("falls back to draft publish mode when stored meta is missing", () => {
+    expect(wechatMetaForm(null).publish_mode).toBe("draft");
   });
 });
 

@@ -445,7 +445,7 @@ export default function Analytics() {
                     </span>
                   ) : (
                     <span className="text-coral-600">
-                      {`失败：${wechatErrorCodeText(result.error_code)}`}
+                      {`失败：${wechatErrorCodeText(result.error_code) || "公众号数据刷新失败，请稍后重试"}`}
                     </span>
                   )}
                 </li>

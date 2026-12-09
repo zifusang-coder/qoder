@@ -58,6 +58,24 @@ function defaultMeta(
   return {};
 }
 
+export function wechatMetaForm(
+  meta: Record<string, unknown> | null | undefined,
+): Record<string, string | number | boolean> {
+  const form = defaultMeta("wechat");
+  if (!meta) return form;
+  for (const key of Object.keys(form)) {
+    const value = meta[key];
+    if (
+      typeof value === "string" ||
+      typeof value === "number" ||
+      typeof value === "boolean"
+    ) {
+      form[key] = value;
+    }
+  }
+  return form;
+}
+
 export function commentCapabilityLabel(value: unknown): string {
   if (value === "available") return "留言可用";
   if (value === "unavailable") return "留言不可用";
@@ -129,6 +147,75 @@ export function metaPayload(
   return {};
 }
 
+function WechatMetaFields({
+  meta,
+  onChange,
+}: {
+  meta: Record<string, string | number | boolean>;
+  onChange: (next: Record<string, string | number | boolean>) => void;
+}) {
+  return (
+    <>
+      <label className="block space-y-1 text-sm text-ink-500">
+        <span>封面素材 ID *</span>
+        <input
+          className="input text-ink-900"
+          maxLength={200}
+          required
+          value={String(meta.thumb_media_id ?? "")}
+          onChange={(e) => onChange({ ...meta, thumb_media_id: e.target.value })}
+          placeholder="thumb_media_id"
+        />
+      </label>
+      <label className="block space-y-1 text-sm text-ink-500">
+        <span>作者（可选）</span>
+        <input
+          className="input text-ink-900"
+          maxLength={64}
+          value={String(meta.author ?? "")}
+          onChange={(e) => onChange({ ...meta, author: e.target.value })}
+        />
+      </label>
+      <label className="block space-y-1 text-sm text-ink-500">
+        <span>发布方式</span>
+        <select
+          className="input text-ink-900"
+          value={String(meta.publish_mode ?? "draft")}
+          onChange={(e) => onChange({ ...meta, publish_mode: e.target.value })}
+        >
+          <option value="draft">草稿（draft）</option>
+          <option value="freepublish">直接发布（freepublish）</option>
+        </select>
+      </label>
+      {meta.publish_mode === "freepublish" && (
+        <p className="text-xs text-honey-600">
+          开启后审核通过执行会真实发布，请确认公众号后台设置
+        </p>
+      )}
+      <label className="flex items-center gap-2 text-sm text-ink-700">
+        <input
+          type="checkbox"
+          checked={Boolean(meta.need_open_comment)}
+          onChange={(e) =>
+            onChange({ ...meta, need_open_comment: e.target.checked })
+          }
+        />
+        允许读者评论
+      </label>
+      <label className="flex items-center gap-2 text-sm text-ink-700">
+        <input
+          type="checkbox"
+          checked={Boolean(meta.only_fans_can_comment)}
+          onChange={(e) =>
+            onChange({ ...meta, only_fans_can_comment: e.target.checked })
+          }
+        />
+        仅关注者可评论
+      </label>
+    </>
+  );
+}
+
 export default function Accounts() {
   const qc = useQueryClient();
   const { isAdmin, canWrite } = useAuth();
@@ -148,6 +235,10 @@ export default function Accounts() {
   const [credentialForm, setCredentialForm] = useState<Record<string, string>>(
     {},
   );
+  const [metaFor, setMetaFor] = useState("");
+  const [metaForm, setMetaForm] = useState<
+    Record<string, string | number | boolean>
+  >(defaultMeta("wechat"));
   const [revokingId, setRevokingId] = useState("");
   const [purgingId, setPurgingId] = useState("");
   const [loginSession, setLoginSession] = useState<{
@@ -257,6 +348,35 @@ export default function Accounts() {
         id: variables.id,
         kind: "ok",
         text: "凭据已更新",
+      });
+    },
+    onError: (err, variables) =>
+      setRowFeedback({
+        id: variables.id,
+        kind: "error",
+        text: errorText(err),
+      }),
+  });
+
+  const updateMeta = useMutation({
+    mutationFn: ({
+      id,
+      meta,
+    }: {
+      id: string;
+      meta: Record<string, string | number>;
+    }) =>
+      api<Account>(`/accounts/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ meta }),
+      }),
+    onSuccess: (_account, variables) => {
+      qc.invalidateQueries({ queryKey: ["accounts"] });
+      setMetaFor("");
+      setRowFeedback({
+        id: variables.id,
+        kind: "ok",
+        text: "公众号设置已更新",
       });
     },
     onError: (err, variables) =>
@@ -461,6 +581,20 @@ export default function Accounts() {
     });
   }
 
+  function submitMeta(event: FormEvent, account: Account) {
+    event.preventDefault();
+    if (!String(metaForm.thumb_media_id ?? "").trim()) {
+      setRowFeedback({ id: account.id, kind: "error", text: "请填写封面素材 ID" });
+      return;
+    }
+    setRowFeedback(null);
+    const payload = metaPayload("wechat", metaForm);
+    // 表单不编辑留言能力；PATCH 只合并提交键，删掉它可保留探测结果，
+    // 避免用表单打开时的旧值覆盖刚探测出的新值。
+    delete payload.comment_capability;
+    updateMeta.mutate({ id: account.id, meta: payload });
+  }
+
   function revokeAccount(account: Account) {
     setRowFeedback(null);
     setRevokingId("");
@@ -554,76 +688,7 @@ export default function Accounts() {
             ))}
 
             {platform === "wechat" && (
-              <>
-                <label className="block space-y-1 text-sm text-ink-500">
-                  <span>封面素材 ID *</span>
-                  <input
-                    className="input text-ink-900"
-                    maxLength={200}
-                    required
-                    value={String(meta.thumb_media_id ?? "")}
-                    onChange={(e) =>
-                      setMeta({ ...meta, thumb_media_id: e.target.value })
-                    }
-                    placeholder="thumb_media_id"
-                  />
-                </label>
-                <label className="block space-y-1 text-sm text-ink-500">
-                  <span>作者（可选）</span>
-                  <input
-                    className="input text-ink-900"
-                    maxLength={64}
-                    value={String(meta.author ?? "")}
-                    onChange={(e) =>
-                      setMeta({ ...meta, author: e.target.value })
-                    }
-                  />
-                </label>
-                <label className="block space-y-1 text-sm text-ink-500">
-                  <span>发布方式</span>
-                  <select
-                    className="input text-ink-900"
-                    value={String(meta.publish_mode ?? "draft")}
-                    onChange={(e) =>
-                      setMeta({ ...meta, publish_mode: e.target.value })
-                    }
-                  >
-                    <option value="draft">草稿（draft）</option>
-                    <option value="freepublish">直接发布（freepublish）</option>
-                  </select>
-                </label>
-                {meta.publish_mode === "freepublish" && (
-                  <p className="text-xs text-honey-600">
-                    开启后审核通过执行会真实发布，请确认公众号后台设置
-                  </p>
-                )}
-                <label className="flex items-center gap-2 text-sm text-ink-700">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(meta.need_open_comment)}
-                    onChange={(e) =>
-                      setMeta({
-                        ...meta,
-                        need_open_comment: e.target.checked,
-                      })
-                    }
-                  />
-                  允许读者评论
-                </label>
-                <label className="flex items-center gap-2 text-sm text-ink-700">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(meta.only_fans_can_comment)}
-                    onChange={(e) =>
-                      setMeta({
-                        ...meta,
-                        only_fans_can_comment: e.target.checked,
-                      })
-                    }
-                  />
-                  仅关注者可评论
-                </label>
-              </>
+              <WechatMetaFields meta={meta} onChange={setMeta} />
             )}
 
             {platform === "toutiao" && (
@@ -894,6 +959,7 @@ export default function Accounts() {
                               name: account.name,
                             });
                             setCredentialFor("");
+                            setMetaFor("");
                             setRowFeedback(null);
                           }}
                         >
@@ -907,6 +973,7 @@ export default function Accounts() {
                               setCredentialFor(account.id);
                               setCredentialForm({});
                               setEditing(null);
+                              setMetaFor("");
                               setRowFeedback(null);
                             }}
                           >
@@ -916,21 +983,42 @@ export default function Accounts() {
                         {account.platform === "wechat" && (
                           <button
                             type="button"
-                            className="rounded border border-line px-3 py-1.5 text-sm text-ink-700 hover:border-ink-300 disabled:opacity-50"
-                            disabled={
-                              probeComments.isPending &&
-                              probeComments.variables?.id === account.id
-                            }
+                            className="rounded border border-line px-3 py-1.5 text-sm text-ink-700 hover:border-ink-300"
                             onClick={() => {
+                              setEditing(null);
+                              setCredentialFor("");
+                              setMetaFor(account.id);
+                              setMetaForm(wechatMetaForm(account.meta));
                               setRowFeedback(null);
-                              probeComments.mutate(account);
                             }}
                           >
-                            {probeComments.isPending &&
-                            probeComments.variables?.id === account.id
-                              ? "检测中…"
-                              : "检测留言能力"}
+                            编辑公众号设置
                           </button>
+                        )}
+                        {account.platform === "wechat" && (
+                          <span className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              className="rounded border border-line px-3 py-1.5 text-sm text-ink-700 hover:border-ink-300 disabled:opacity-50"
+                              title="按租户最近一篇已记录的公众号文章检测"
+                              disabled={
+                                probeComments.isPending &&
+                                probeComments.variables?.id === account.id
+                              }
+                              onClick={() => {
+                                setRowFeedback(null);
+                                probeComments.mutate(account);
+                              }}
+                            >
+                              {probeComments.isPending &&
+                              probeComments.variables?.id === account.id
+                                ? "检测中…"
+                                : "检测留言能力"}
+                            </button>
+                            <span className="text-xs text-ink-500">
+                              按最近文章检测
+                            </span>
+                          </span>
                         )}
                         {revokingId === account.id ? (
                           <span className="flex flex-wrap items-center gap-2 rounded border border-coral-100 px-3 py-1.5 text-sm text-coral-600">
@@ -959,6 +1047,7 @@ export default function Accounts() {
                               setRevokingId(account.id);
                               setEditing(null);
                               setCredentialFor("");
+                              setMetaFor("");
                               setRowFeedback(null);
                             }}
                           >
@@ -1040,6 +1129,33 @@ export default function Accounts() {
                         >
                           取消
                         </button>
+                      </form>
+                    )}
+
+                    {metaFor === account.id && (
+                      <form
+                        className="mt-3 space-y-2 border-t border-line pt-3"
+                        onSubmit={(event) => submitMeta(event, account)}
+                      >
+                        <p className="text-xs text-ink-500">
+                          修改发布方式与评论开关（PATCH 仅合并提交项）。
+                        </p>
+                        <WechatMetaFields meta={metaForm} onChange={setMetaForm} />
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            className="btn-primary"
+                            disabled={updateMeta.isPending}
+                          >
+                            {updateMeta.isPending ? "保存中…" : "保存设置"}
+                          </button>
+                          <button
+                            type="button"
+                            className="rounded border border-line px-4 py-2 text-sm text-ink-700"
+                            onClick={() => setMetaFor("")}
+                          >
+                            取消
+                          </button>
+                        </div>
                       </form>
                     )}
 
