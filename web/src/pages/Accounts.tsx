@@ -26,9 +26,20 @@ import {
   usePlatforms,
 } from "../platforms";
 import { errorText, type Account } from "../types";
+import {
+  capabilityHint,
+  wechatErrorText,
+} from "../wechatComments";
 
 type Feedback = { kind: "ok" | "error"; text: string };
 type RowFeedback = Feedback & { id: string };
+
+interface CommentTest {
+  capability: string;
+  ok: boolean;
+}
+
+const COMMENT_CAPABILITIES = new Set(["unknown", "available", "unavailable"]);
 
 function defaultMeta(
   platform: string,
@@ -39,10 +50,19 @@ function defaultMeta(
       thumb_media_id: "",
       need_open_comment: false,
       only_fans_can_comment: false,
+      publish_mode: "draft",
+      comment_capability: "",
     };
   }
   if (platform === "toutiao") return { author: "" };
   return {};
+}
+
+export function commentCapabilityLabel(value: unknown): string {
+  if (value === "available") return "留言可用";
+  if (value === "unavailable") return "留言不可用";
+  if (value === "unknown") return "留言待确认";
+  return "";
 }
 
 function statusLabel(status: string): string {
@@ -79,7 +99,7 @@ function credentialPayload(
   return payload;
 }
 
-function metaPayload(
+export function metaPayload(
   platform: string,
   meta: Record<string, string | number | boolean>,
 ): Record<string, string | number> {
@@ -91,6 +111,15 @@ function metaPayload(
     };
     const author = String(meta.author ?? "").trim();
     if (author) payload.author = author;
+    // 发布方式只在明确设置时回传：PATCH 只合并提交键，省略会保留原值。
+    const mode = String(meta.publish_mode ?? "").trim();
+    if (mode) payload.publish_mode = mode;
+    // comment_capability 由「检测留言能力」写入；表单默认值不回传，避免
+    // 用空串覆盖探测结果。
+    const capability = String(meta.comment_capability ?? "").trim();
+    if (COMMENT_CAPABILITIES.has(capability)) {
+      payload.comment_capability = capability;
+    }
     return payload;
   }
   if (platform === "toutiao") {
@@ -339,6 +368,28 @@ export default function Accounts() {
       }),
   });
 
+  const probeComments = useMutation({
+    mutationFn: (account: Account) =>
+      api<CommentTest>("/wechat/comment-test", {
+        method: "POST",
+        body: JSON.stringify({}),
+      }),
+    onSuccess: (payload, account) => {
+      qc.invalidateQueries({ queryKey: ["accounts"] });
+      setRowFeedback({
+        id: account.id,
+        kind: payload.ok ? "ok" : "error",
+        text: capabilityHint(payload.capability),
+      });
+    },
+    onError: (err, account) =>
+      setRowFeedback({
+        id: account.id,
+        kind: "error",
+        text: wechatErrorText(err),
+      }),
+  });
+
   function selectPlatform(next: string) {
     setPlatform(next);
     setCredentials({});
@@ -528,6 +579,24 @@ export default function Accounts() {
                     }
                   />
                 </label>
+                <label className="block space-y-1 text-sm text-ink-500">
+                  <span>发布方式</span>
+                  <select
+                    className="input text-ink-900"
+                    value={String(meta.publish_mode ?? "draft")}
+                    onChange={(e) =>
+                      setMeta({ ...meta, publish_mode: e.target.value })
+                    }
+                  >
+                    <option value="draft">草稿（draft）</option>
+                    <option value="freepublish">直接发布（freepublish）</option>
+                  </select>
+                </label>
+                {meta.publish_mode === "freepublish" && (
+                  <p className="text-xs text-honey-600">
+                    开启后审核通过执行会真实发布，请确认公众号后台设置
+                  </p>
+                )}
                 <label className="flex items-center gap-2 text-sm text-ink-700">
                   <input
                     type="checkbox"
@@ -625,6 +694,16 @@ export default function Accounts() {
                 const accountSpec =
                   specFor(account.platform, specs) ?? group.spec;
                 const active = account.status === "active";
+                const commentLabel =
+                  account.platform === "wechat"
+                    ? commentCapabilityLabel(account.meta?.comment_capability)
+                    : "";
+                const commentTone =
+                  account.meta?.comment_capability === "available"
+                    ? "bg-mint-50 text-mint-700"
+                    : account.meta?.comment_capability === "unavailable"
+                      ? "bg-coral-50 text-coral-600"
+                      : "bg-brand-50 text-ink-500";
                 const feedback =
                   rowFeedback?.id === account.id ? rowFeedback : null;
                 return (
@@ -645,6 +724,13 @@ export default function Accounts() {
                             ] ?? account.capability}
                           </span>
                           <span>{account.capability_note}</span>
+                          {commentLabel && (
+                            <span
+                              className={`inline-flex rounded-full px-2 py-0.5 font-medium ${commentTone}`}
+                            >
+                              {commentLabel}
+                            </span>
+                          )}
                         </p>
                       </div>
                       <span
@@ -825,6 +911,25 @@ export default function Accounts() {
                             }}
                           >
                             更新凭据
+                          </button>
+                        )}
+                        {account.platform === "wechat" && (
+                          <button
+                            type="button"
+                            className="rounded border border-line px-3 py-1.5 text-sm text-ink-700 hover:border-ink-300 disabled:opacity-50"
+                            disabled={
+                              probeComments.isPending &&
+                              probeComments.variables?.id === account.id
+                            }
+                            onClick={() => {
+                              setRowFeedback(null);
+                              probeComments.mutate(account);
+                            }}
+                          >
+                            {probeComments.isPending &&
+                            probeComments.variables?.id === account.id
+                              ? "检测中…"
+                              : "检测留言能力"}
                           </button>
                         )}
                         {revokingId === account.id ? (

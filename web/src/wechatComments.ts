@@ -70,3 +70,10 @@ export function wechatErrorText(err: unknown): string {
   if (err instanceof ApiError && ERROR_COPY[err.code]) return ERROR_COPY[err.code];
   return err instanceof Error && err.message ? err.message : "请求失败";
 }
+
+// 批量结果里只有错误码（没有异常对象）：已知码走同一份文案，未知码只给
+// 通用提示，绝不把原始异常文本透给用户。
+export function wechatErrorCodeText(code: string | null | undefined): string {
+  if (!code) return "";
+  return ERROR_COPY[code] ?? "公众号数据刷新失败，请稍后重试";
+}

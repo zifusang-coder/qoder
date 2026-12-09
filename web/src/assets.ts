@@ -122,3 +122,17 @@ export function formatAssetSize(size: number): string {
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
+
+// 签名预览 URL 来自后端且是 /api 相对路径；二维码要贴进公众号正文，必须是
+// 绝对 http(s) 地址，否则 markdownToWechat 会省略二维码区块。任何解析失败
+// 或被协议相对/非 http(s) 形式都返回空串，由调用方静默降级。
+export function absoluteAssetUrl(relative: string, origin: string): string {
+  const trimmed = (relative ?? "").trim();
+  if (!trimmed || trimmed.startsWith("//")) return "";
+  try {
+    const resolved = new URL(trimmed, origin);
+    return /^https?:$/i.test(resolved.protocol) ? resolved.href : "";
+  } catch {
+    return "";
+  }
+}

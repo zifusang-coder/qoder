@@ -34,11 +34,14 @@ const TOKEN_KEYS = [
 // baseline covers the pure-body markdown only (no tables / fenced code); the
 // structural elements added later are byte-locked separately below, matching
 // the backend T7 whitelist in backend/app/services/wechat_render.py.
+// `li` now follows the theme lineHeight (1.85 by default) so the preview is
+// exactly what the backend renders after freepublish ("预览即所得"); plain
+// body paragraphs were already on the same token, so their bytes never moved.
 const BASELINE_MARKDOWN =
   "# 标题\n\n正文 **粗**\n\n- 一\n- 二\n\n> 引用\n\n---\n\n`code`\n\n![图](https://example.com/a.png)";
 
 const BASELINE_HTML =
-  '<section style="font-size:15px;line-height:1.85;color:#374151;word-break:break-word;"><h1 style="margin:32px 0 16px;font-size:24px;font-weight:700;line-height:1.4;color:#111827;">标题</h1>\n<p style="margin:0 0 16px;font-size:15px;line-height:1.85;color:#374151;">正文 <strong>粗</strong></p>\n<ul style="margin:0 0 16px;padding-left:22px;">\n<li style="margin:0 0 8px;font-size:15px;line-height:1.8;color:#374151;">一</li>\n<li style="margin:0 0 8px;font-size:15px;line-height:1.8;color:#374151;">二</li>\n</ul>\n<blockquote style="margin:0 0 16px;padding:12px 16px;border-left:3px solid #93c5fd;background:#f8fafc;color:#475569;">\n<p style="margin:0 0 16px;font-size:15px;line-height:1.85;color:#374151;">引用</p>\n</blockquote>\n<hr style="border:none;border-top:1px solid #e5e7eb;margin:24px 0;">\n<p style="margin:0 0 16px;font-size:15px;line-height:1.85;color:#374151;"><code style="font-family:Menlo,Consolas,monospace;font-size:13px;background:#f3f4f6;padding:2px 5px;border-radius:4px;color:#be185d;">code</code></p>\n<p style="margin:0 0 16px;font-size:15px;line-height:1.85;color:#374151;"><img src="https://example.com/a.png" alt="图" style="display:block;max-width:100%;height:auto;margin:16px auto;border-radius:8px;"></p>\n</section>';
+  '<section style="font-size:15px;line-height:1.85;color:#374151;word-break:break-word;"><h1 style="margin:32px 0 16px;font-size:24px;font-weight:700;line-height:1.4;color:#111827;">标题</h1>\n<p style="margin:0 0 16px;font-size:15px;line-height:1.85;color:#374151;">正文 <strong>粗</strong></p>\n<ul style="margin:0 0 16px;padding-left:22px;">\n<li style="margin:0 0 8px;font-size:15px;line-height:1.85;color:#374151;">一</li>\n<li style="margin:0 0 8px;font-size:15px;line-height:1.85;color:#374151;">二</li>\n</ul>\n<blockquote style="margin:0 0 16px;padding:12px 16px;border-left:3px solid #93c5fd;background:#f8fafc;color:#475569;">\n<p style="margin:0 0 16px;font-size:15px;line-height:1.85;color:#374151;">引用</p>\n</blockquote>\n<hr style="border:none;border-top:1px solid #e5e7eb;margin:24px 0;">\n<p style="margin:0 0 16px;font-size:15px;line-height:1.85;color:#374151;"><code style="font-family:Menlo,Consolas,monospace;font-size:13px;background:#f3f4f6;padding:2px 5px;border-radius:4px;color:#be185d;">code</code></p>\n<p style="margin:0 0 16px;font-size:15px;line-height:1.85;color:#374151;"><img src="https://example.com/a.png" alt="图" style="display:block;max-width:100%;height:auto;margin:16px auto;border-radius:8px;"></p>\n</section>';
 
 // Structural, non-body elements are locked to the new sanitizer bytes, in line
 // with backend T7. Tables stay unstyled (no entries in buildStyles), so the
@@ -91,6 +94,21 @@ describe("theme token extensions", () => {
     expect(html).not.toContain("扫码关注");
     // Root <section> only: neither the follow guide nor the tail block exists.
     expect(html.match(/<section/g)).toHaveLength(1);
+  });
+
+  it("drives list item line-height from the theme token (预览即所得)", () => {
+    // Pinned by T8 carry-over: the backend renders `li` with the theme
+    // lineHeight, so the preview must not keep its own tighter 1.8 rhythm.
+    expect(markdownToWechat("- 一")).toContain(
+      '<li style="margin:0 0 8px;font-size:15px;line-height:1.85;color:#374151;">',
+    );
+    expect(markdownToWechat("- 一", { lineHeight: "2" })).toContain(
+      '<li style="margin:0 0 8px;font-size:15px;line-height:2;color:#374151;">',
+    );
+    const minimal = BUILTIN_THEMES.find((theme) => theme.key === "minimal");
+    expect(markdownToWechat("- 一", minimal?.tokens)).toContain(
+      "line-height:2;color:#374151;",
+    );
   });
 
   it("injects paragraph spacing and first line indent", () => {

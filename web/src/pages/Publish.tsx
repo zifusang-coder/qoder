@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../auth-context";
-import { api } from "../client";
+import { ApiError, api } from "../client";
 import EmptyState, { InlineError } from "../components/EmptyState";
 import PlatformPreview from "../components/PlatformPreview";
 import { coverButtonDisabled, isMediaJobActive } from "../media";
@@ -39,7 +39,7 @@ import {
   type PrecheckResult,
   type VersionList,
 } from "../types";
-import { BUILTIN_THEMES } from "../wechatThemes";
+import { BUILTIN_THEMES, resolveTokens, type PartialThemeTokens } from "../wechatThemes";
 
 type JobAction = { job: Job; action: JobActionKind; note?: string };
 
@@ -131,6 +131,9 @@ export default function Publish() {
   const [cancelingId, setCancelingId] = useState("");
   const [confirmDeleteJob, setConfirmDeleteJob] = useState("");
   const [draftThemes, setDraftThemes] = useState<Record<string, string>>({});
+  // 发布任务 id → 另存主题的内联表单（名称草稿）。
+  const [themeSaveJob, setThemeSaveJob] = useState("");
+  const [themeSaveName, setThemeSaveName] = useState("");
   // 发布任务 id → 生成封面返回的媒体任务（含轮询后的最新状态）。
   const [coverJobs, setCoverJobs] = useState<Record<string, MediaJob>>({});
   const quickSlots = slotSuggestions(new Date()).slice(0, 6);
@@ -164,6 +167,18 @@ export default function Publish() {
       canWrite &&
       (jobs.data?.items ?? []).some((job) => job.platform === "wechat"),
   });
+
+  // 把当前任务选中的内置/自定义主题解析成完整 token，供「另存为主题」。
+  function themeTokens(themeKey: string): PartialThemeTokens | undefined {
+    if (themeKey.startsWith("custom:")) {
+      const found = (wechatThemes.data ?? []).find(
+        (theme) => `custom:${theme.id}` === themeKey,
+      );
+      return found?.tokens as PartialThemeTokens | undefined;
+    }
+    return BUILTIN_THEMES.find((theme) => `builtin:${theme.key}` === themeKey)
+      ?.tokens;
+  }
 
   const act = useMutation({
     mutationFn: async ({
@@ -299,6 +314,37 @@ export default function Publish() {
         jobId: variables.job.id,
         kind: "error",
         text: errorText(err),
+      });
+    },
+  });
+
+  const saveTheme = useMutation({
+    mutationFn: ({ job, name }: { job: Job; name: string }) =>
+      api<CustomWechatTheme>("/wechat-themes", {
+        method: "POST",
+        body: JSON.stringify({
+          name,
+          tokens: resolveTokens(themeTokens(draftThemes[job.id] ?? "builtin:default")),
+        }),
+      }),
+    onSuccess: (_theme, { job, name }) => {
+      qc.invalidateQueries({ queryKey: ["wechat-themes"] });
+      setThemeSaveJob("");
+      setThemeSaveName("");
+      setFeedback({
+        jobId: job.id,
+        kind: "ok",
+        text: `已保存为主题「${name}」`,
+      });
+    },
+    onError: (err, { job }) => {
+      setFeedback({
+        jobId: job.id,
+        kind: "error",
+        text:
+          err instanceof ApiError && err.code === "theme_exists"
+            ? "主题名称重复"
+            : errorText(err),
       });
     },
   });
@@ -450,6 +496,20 @@ export default function Publish() {
     }
     setFeedback(null);
     reschedule.mutate({ job, scheduledAt });
+  }
+
+  function submitThemeSave(job: Job) {
+    const name = themeSaveName.trim();
+    if (name.length < 1 || name.length > 50) {
+      setFeedback({
+        jobId: job.id,
+        kind: "error",
+        text: "主题名称需为 1–50 个字符",
+      });
+      return;
+    }
+    setFeedback(null);
+    saveTheme.mutate({ job, name });
   }
 
   function cancelJob(job: Job) {
@@ -662,6 +722,56 @@ export default function Publish() {
                           ))}
                         </select>
                       </label>
+                      {themeSaveJob === job.id ? (
+                        <span className="flex flex-wrap items-center gap-2">
+                          <input
+                            className="input w-44 text-xs text-ink-900"
+                            maxLength={50}
+                            aria-label="新主题名称"
+                            placeholder="新主题名称（1-50 字）"
+                            value={themeSaveName}
+                            onChange={(event) =>
+                              setThemeSaveName(event.target.value)
+                            }
+                          />
+                          <button
+                            type="button"
+                            className="btn-secondary text-xs"
+                            disabled={
+                              saveTheme.isPending &&
+                              saveTheme.variables?.job.id === job.id
+                            }
+                            onClick={() => submitThemeSave(job)}
+                          >
+                            {saveTheme.isPending &&
+                            saveTheme.variables?.job.id === job.id
+                              ? "保存中…"
+                              : "保存为自定义主题"}
+                          </button>
+                          <button
+                            type="button"
+                            className="rounded px-2 py-1 text-xs text-ink-500 hover:text-ink-900"
+                            onClick={() => {
+                              setThemeSaveJob("");
+                              setThemeSaveName("");
+                            }}
+                          >
+                            取消
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="rounded border border-line px-4 py-2 text-sm text-ink-700 hover:border-brand-300 hover:text-brand-700"
+                          onClick={() => {
+                            setThemeSaveJob(job.id);
+                            setThemeSaveName("");
+                            setFeedback(null);
+                          }}
+                        >
+                          另存为主题
+                        </button>
+                      )}
                       <button
                         type="button"
                         className="rounded border border-line px-4 py-2 text-sm text-ink-700 hover:border-brand-300 hover:text-brand-700 disabled:opacity-50"

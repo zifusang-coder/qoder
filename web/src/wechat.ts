@@ -25,10 +25,10 @@ const ALLOWED_ATTRS: Record<string, string[]> = {
 const LANGUAGE_CLASS = /^language-[A-Za-z0-9_+-]+$/;
 
 // With the default tokens this must reproduce the former STYLES constants
-// byte for byte (locked by wechatThemeTokens.test.ts); only the token-driven
-// values are interpolated. `li` keeps its own fixed line-height (1.8) because
-// the legacy style sheet used a tighter list rhythm than the paragraph
-// lineHeight token.
+// byte for byte except for `li` (locked by wechatThemeTokens.test.ts). `li`
+// intentionally follows the theme `lineHeight` so the in-app preview matches
+// what the backend renders after freepublish (预览即所得); the legacy sheet
+// used a tighter 1.8 list rhythm that the backend never had.
 function buildStyles(theme: WechatThemeTokens): Record<string, string> {
   const indent =
     theme.firstLineIndent !== "" && theme.firstLineIndent !== "0"
@@ -54,7 +54,7 @@ function buildStyles(theme: WechatThemeTokens): Record<string, string> {
     p: `margin:0 0 ${theme.paragraphSpacing};font-size:${theme.fontSize};line-height:${theme.lineHeight};color:${theme.color};${indent}`,
     ul: "margin:0 0 16px;padding-left:22px;",
     ol: "margin:0 0 16px;padding-left:22px;",
-    li: `margin:0 0 8px;font-size:${theme.fontSize};line-height:1.8;color:${theme.color};`,
+    li: `margin:0 0 8px;font-size:${theme.fontSize};line-height:${theme.lineHeight};color:${theme.color};`,
     blockquote,
     pre: `margin:0 0 16px;padding:14px 16px;background:${theme.codeBg};border-radius:8px;overflow-x:auto;font-size:13px;line-height:1.6;`,
     code: `font-family:Menlo,Consolas,monospace;font-size:13px;background:${theme.codeBg};padding:2px 5px;border-radius:4px;color:#be185d;`,

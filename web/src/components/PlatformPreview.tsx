@@ -1,11 +1,17 @@
 import DOMPurify from "dompurify";
+import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { absoluteAssetUrl, type BrandKit, type PreviewUrls } from "../assets";
 import { api, fetchBlob } from "../client";
 import { previewApiPath } from "../media";
 import { clipboardWriteSupported, previewStyle, previewTitle } from "../preview";
 import { platformLabel } from "../types";
 import { markdownToWechat } from "../wechat";
-import { BUILTIN_THEMES, type PartialThemeTokens } from "../wechatThemes";
+import {
+  BUILTIN_THEMES,
+  resolveTokens,
+  type PartialThemeTokens,
+} from "../wechatThemes";
 
 interface Props {
   platform: string;
@@ -168,10 +174,41 @@ export default function PlatformPreview({
     }
     return BUILTIN_THEMES.find((t) => `builtin:${t.key}` === themeKey)?.tokens;
   }, [themeKey, customThemes]);
+  const resolvedTokens = useMemo(
+    () => resolveTokens(activeTokens),
+    [activeTokens],
+  );
+  // 二维码只在主题开启且已有正文时查询；任何一步失败都静默省略二维码，
+  // 不阻塞正文预览（正文与复制仍走同一 safeHtml）。
+  const qrWanted =
+    platform === "wechat" && resolvedTokens.showQr === "on" && Boolean(body);
+  const brandKit = useQuery({
+    queryKey: ["brand-kit"],
+    queryFn: () => api<BrandKit>("/brand-kit"),
+    enabled: qrWanted,
+    retry: false,
+  });
+  const qrAssetId = brandKit.data?.qr_asset_id ?? "";
+  const qrPreview = useQuery({
+    queryKey: ["asset-preview-url", qrAssetId],
+    queryFn: async () => {
+      const ref = `nm-asset:${qrAssetId}`;
+      const resp = await api<PreviewUrls>("/assets/preview-urls", {
+        method: "POST",
+        body: JSON.stringify({ refs: [ref] }),
+      });
+      return absoluteAssetUrl(resp.urls[ref] ?? "", window.location.origin);
+    },
+    enabled: qrWanted && Boolean(qrAssetId),
+    retry: false,
+  });
+  const qrUrl = qrPreview.data ?? "";
   const wechatHtml = useMemo(
     () =>
-      platform === "wechat" && body ? markdownToWechat(body, activeTokens) : "",
-    [platform, body, activeTokens],
+      platform === "wechat" && body
+        ? markdownToWechat(body, activeTokens, { qrUrl })
+        : "",
+    [platform, body, activeTokens, qrUrl],
   );
   // R27: sanitize again immediately before each sink, even though C1 already did.
   const safeHtml = useMemo(

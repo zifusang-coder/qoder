@@ -28,14 +28,27 @@ import {
 import {
   errorText,
   platformLabel,
+  type Account,
   type AnalyticsOverview,
   type Content,
   type ImportResult,
   type PostmortemResult,
   type ProjectList,
 } from "../types";
+import { wechatErrorCodeText, wechatErrorText } from "../wechatComments";
 
 const MAX_CSV_BYTES = 5 * 1024 * 1024;
+
+// 与后端 RefreshResult 对齐：批量刷新逐账号返回，失败只带错误码。
+interface RefreshResult {
+  account_id: string;
+  ok: boolean;
+  fetched: number;
+  matched: number;
+  unmatched: number;
+  denied: boolean;
+  error_code: string | null;
+}
 
 type ImportNotice = { kind: "ok" | "warn" | "error"; text: string };
 type PostmortemFeedback = {
@@ -64,9 +77,13 @@ interface UnmatchedItem {
 
 export default function Analytics() {
   const qc = useQueryClient();
-  const { canWrite } = useAuth();
+  const { canWrite, isAdmin } = useAuth();
   const [projectId, setProjectId] = useState("");
   const [file, setFile] = useState<File | null>(null);
+  const [refreshResults, setRefreshResults] = useState<
+    RefreshResult[] | null
+  >(null);
+  const [refreshError, setRefreshError] = useState("");
   const [importNotice, setImportNotice] = useState<ImportNotice | null>(null);
   const [postmortemFeedback, setPostmortemFeedback] =
     useState<PostmortemFeedback | null>(null);
@@ -88,6 +105,34 @@ export default function Analytics() {
   const projects = useQuery({
     queryKey: ["projects"],
     queryFn: () => api<ProjectList>("/projects"),
+  });
+
+  // 刷新结果只带 account_id，管理员额外拉一次账号列表来展示名称。
+  const accounts = useQuery({
+    queryKey: ["accounts"],
+    queryFn: () => api<Account[]>("/accounts"),
+    enabled: isAdmin,
+  });
+  const accountNames = new Map(
+    (accounts.data ?? []).map((account) => [account.id, account.name]),
+  );
+
+  const refreshMetrics = useMutation({
+    mutationFn: () =>
+      api<RefreshResult[]>("/analytics/refresh", {
+        method: "POST",
+        body: JSON.stringify({}),
+      }),
+    onSuccess: (results) => {
+      setRefreshError("");
+      setRefreshResults(results);
+      // ["analytics"] 前缀同时覆盖 overview、insights 与 unmatched。
+      qc.invalidateQueries({ queryKey: ["analytics"] });
+    },
+    onError: (err) => {
+      setRefreshResults(null);
+      setRefreshError(wechatErrorText(err));
+    },
   });
 
   const profiles = useQuery({
@@ -346,12 +391,69 @@ export default function Analytics() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold">数据</h1>
-        <p className="mt-1 text-sm text-ink-500">
-          导入发布数据，按渠道、内容和时段查看表现，并生成单篇复盘。
-        </p>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold">数据</h1>
+          <p className="mt-1 text-sm text-ink-500">
+            导入发布数据，按渠道、内容和时段查看表现，并生成单篇复盘。
+          </p>
+        </div>
+        {isAdmin && (
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={refreshMetrics.isPending}
+            onClick={() => {
+              setRefreshError("");
+              setRefreshResults(null);
+              refreshMetrics.mutate();
+            }}
+          >
+            {refreshMetrics.isPending ? "刷新中…" : "刷新公众号数据"}
+          </button>
+        )}
       </div>
+
+      {refreshError && <InlineError>{refreshError}</InlineError>}
+      {refreshResults && (
+        <section className="card card-pad space-y-2">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 className="text-sm font-semibold">公众号数据刷新结果</h2>
+            <span className="text-xs text-ink-500">
+              逐账号结果，失败项可稍后重试
+            </span>
+          </div>
+          {refreshResults.length === 0 ? (
+            <p className="text-sm text-ink-500">
+              没有需要刷新的活跃公众号账号
+            </p>
+          ) : (
+            <ul className="space-y-1 text-sm">
+              {refreshResults.map((result) => (
+                <li
+                  key={result.account_id}
+                  className="flex flex-wrap items-baseline gap-2"
+                >
+                  <span className="font-medium text-ink-900">
+                    {accountNames.get(result.account_id) ??
+                      `账号 ${result.account_id.slice(0, 8)}`}
+                  </span>
+                  {result.ok ? (
+                    <span className="text-brand-600">
+                      {`成功：拉取 ${result.fetched} 篇，匹配 ${result.matched} 篇，未匹配 ${result.unmatched} 篇`}
+                      {result.denied ? "（接口权限受限）" : ""}
+                    </span>
+                  ) : (
+                    <span className="text-coral-600">
+                      {`失败：${wechatErrorCodeText(result.error_code)}`}
+                    </span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
 
       <div className="grid gap-4 card p-5 md:grid-cols-3">
         <label className="min-w-0 space-y-1 text-sm text-ink-500">
