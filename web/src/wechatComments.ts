@@ -30,11 +30,6 @@ export interface WechatCommentRow {
   reply_at: string | null;
 }
 
-// Short aliases kept for call sites that use the plan's shorter names.
-export type ArticleRow = WechatArticleRow;
-export type ArticleList = WechatArticleList;
-export type CommentRow = WechatCommentRow;
-
 export function capabilityHint(capability: string): string {
   if (capability === "available") return "留言能力已开通";
   if (capability === "unavailable") {

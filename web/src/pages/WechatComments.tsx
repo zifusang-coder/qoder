@@ -103,7 +103,7 @@ export default function WechatComments() {
     queryKey: ["wechat-comments", selectedId],
     queryFn: () =>
       api<WechatCommentRow[]>(`/wechat/articles/${selectedId}/comments`),
-    enabled: Boolean(selectedId),
+    enabled: Boolean(selectedArticle),
   });
   const writeBlocked =
     selectedArticle?.comment_capability === "unavailable";
@@ -251,6 +251,7 @@ export default function WechatComments() {
 
   function submitManual(event: FormEvent) {
     event.preventDefault();
+    if (manualSync.isPending) return;
     setFormError("");
     if (!accountId) {
       setFormError("请选择公众号账号");
@@ -384,10 +385,7 @@ export default function WechatComments() {
                       <button
                         type="button"
                         className="btn-secondary text-xs"
-                        disabled={
-                          syncArticle.isPending &&
-                          syncArticle.variables === article.id
-                        }
+                        disabled={syncArticle.isPending}
                         onClick={() => {
                           setNotice(null);
                           syncArticle.mutate(article.id);
@@ -610,6 +608,7 @@ export default function WechatComments() {
                     >
                       <textarea
                         className="input min-h-20 text-ink-900"
+                        aria-label="回复内容"
                         maxLength={600}
                         value={replyText}
                         disabled={reply.isPending}
