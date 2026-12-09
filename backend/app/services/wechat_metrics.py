@@ -26,6 +26,8 @@ WECHAT_METRIC_MAP = {
     "add_to_fav_user": "saves",
 }
 METRIC_DENIED_CODES = (48001, 61023)
+IP_NOT_ALLOWED_CODES = (40164,)
+RATE_LIMIT_CODES = (45009, 45047)
 
 _INSERT_BY_DIALECT = {
     "postgresql": postgresql_insert,
@@ -39,6 +41,27 @@ class WechatMetricsError(RuntimeError):
     def __init__(self, message: str, errcode: int = 0):
         super().__init__(message)
         self.errcode = errcode
+
+
+def map_wechat_error(exc: WechatMetricsError) -> AppError:
+    """把公众号接口错误映射为可操作错误码（消息不含 URL/token/secret）。"""
+    if exc.errcode in METRIC_DENIED_CODES:
+        return AppError(
+            "wechat_metrics_denied",
+            "公众号接口权限不足，请在公众号后台确认「数据统计」接口权限",
+            409,
+        )
+    if exc.errcode in IP_NOT_ALLOWED_CODES:
+        return AppError(
+            "wechat_ip_not_allowed",
+            "公众号 IP 白名单未放行，请将服务器出口 IP 加入公众号后台白名单",
+            409,
+        )
+    if exc.errcode in RATE_LIMIT_CODES:
+        return AppError(
+            "wechat_rate_limited", "公众号接口调用频率受限，请稍后重试", 429
+        )
+    return AppError("wechat_metrics_failed", "公众号接口调用失败，请稍后重试", 502)
 
 
 async def _request_json(client: httpx.AsyncClient, url: str, **kwargs) -> dict:

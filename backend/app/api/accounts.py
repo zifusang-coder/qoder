@@ -81,6 +81,16 @@ def _clean_meta(platform: str, meta: dict) -> dict:
                     "meta 字段 metrics_capability 只能为 available/unavailable/空"
                 )
             cleaned[key] = value
+        elif key == "publish_mode":
+            if value not in ("", "draft", "freepublish"):
+                raise ValueError("meta 字段 publish_mode 只能为 draft/freepublish/空")
+            cleaned[key] = value
+        elif key == "comment_capability":
+            if value not in ("", "unknown", "available", "unavailable"):
+                raise ValueError(
+                    "meta 字段 comment_capability 只能为 unknown/available/unavailable/空"
+                )
+            cleaned[key] = value
         elif key == "browser_enabled":
             if not isinstance(value, bool):
                 raise ValueError("meta 字段 browser_enabled 必须是布尔值")
@@ -499,6 +509,7 @@ async def metrics_test(
         METRIC_DENIED_CODES,
         WechatMetricsError,
         fetch_article_summary,
+        map_wechat_error,
         stable_access_token,
     )
 
@@ -510,10 +521,10 @@ async def metrics_test(
             token = await stable_access_token(client, creds)
             await fetch_article_summary(client, token, iso, iso)
     except WechatMetricsError as exc:
-        ok = False
-        capability = "unavailable" if exc.errcode in METRIC_DENIED_CODES else "available"
-        if capability == "available":
-            raise AppError("metrics_test_failed", "数据接口探测失败，请稍后重试", 502) from None
+        if exc.errcode in METRIC_DENIED_CODES:
+            ok, capability = False, "unavailable"
+        else:
+            raise map_wechat_error(exc) from None
     else:
         ok, capability = True, "available"
     # 先拷贝再改键再整体重赋值：直接在加载出的 dict 上改键，

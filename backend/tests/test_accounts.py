@@ -192,6 +192,54 @@ async def test_meta_is_validated_per_platform(client):
     assert bad_meta.json()["code"] == "validation_error"
 
 
+async def test_account_meta_accepts_publish_mode_and_comment_capability(client):
+    created = await _create(
+        client,
+        credential=WECHAT,
+        meta={"thumb_media_id": "t"},
+    )
+    assert created.status_code == 201
+    account_id = created.json()["id"]
+
+    resp = await client.patch(
+        f"/api/accounts/{account_id}",
+        json={"meta": {"publish_mode": "freepublish"}},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["meta"]["publish_mode"] == "freepublish"
+    assert resp.json()["meta"]["thumb_media_id"] == "t"  # PATCH 合并保留旧键
+
+    resp = await client.patch(
+        f"/api/accounts/{account_id}",
+        json={"meta": {"comment_capability": "available"}},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["meta"]["comment_capability"] == "available"
+    assert resp.json()["meta"]["publish_mode"] == "freepublish"
+
+
+async def test_account_meta_rejects_unknown_publish_mode(client):
+    created = await _create(client, credential=WECHAT, meta={"thumb_media_id": "t"})
+    assert created.status_code == 201
+    resp = await client.patch(
+        f"/api/accounts/{created.json()['id']}",
+        json={"meta": {"publish_mode": "auto"}},
+    )
+    assert resp.status_code == 422
+    assert resp.json()["code"] == "validation_error"
+
+
+async def test_account_meta_rejects_unknown_comment_capability(client):
+    created = await _create(client, credential=WECHAT, meta={"thumb_media_id": "t"})
+    assert created.status_code == 201
+    resp = await client.patch(
+        f"/api/accounts/{created.json()['id']}",
+        json={"meta": {"comment_capability": "enabled"}},
+    )
+    assert resp.status_code == 422
+    assert resp.json()["code"] == "validation_error"
+
+
 async def test_platforms_endpoint_exposes_matrix_without_secrets(client):
     response = await client.get("/api/accounts/platforms")
     assert response.status_code == 200

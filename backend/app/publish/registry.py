@@ -66,8 +66,10 @@ _SPECS: dict[str, PlatformSpec] = {
             "need_open_comment",
             "only_fans_can_comment",
             "metrics_capability",
+            "publish_mode",
+            "comment_capability",
         ),
-        note="使用公众号草稿接口，发布前需配置封面素材 ID",
+        note="默认创建草稿；账号开启 freepublish 后审核通过执行时会提交发布并尝试记录留言定位信息",
     ),
     "douyin": PlatformSpec(
         key="douyin",

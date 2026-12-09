@@ -118,6 +118,8 @@ META_FIELDS = {
         "need_open_comment",
         "only_fans_can_comment",
         "metrics_capability",
+        "publish_mode",
+        "comment_capability",
     ),
     "toutiao": ("author",),
     "xiaohongshu": ("browser_enabled", "session_expires_at"),

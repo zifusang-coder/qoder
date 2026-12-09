@@ -18,8 +18,10 @@ from app.models.user import User
 from app.security import encrypt_secret
 from app.services.wechat_metrics import (
     WECHAT_METRIC_MAP,
+    WechatMetricsError,
     fetch_article_summary,
     fetch_article_total,
+    map_wechat_error,
     refresh_account_metrics,
     stable_access_token,
     upsert_wechat_metrics,
@@ -667,6 +669,44 @@ async def test_metrics_test_denied(client, db_session):
     assert resp.json() == {"capability": "unavailable", "ok": False}
     await db_session.refresh(account)
     assert account.meta["metrics_capability"] == "unavailable"
+
+
+def test_map_wechat_error_codes():
+    assert map_wechat_error(WechatMetricsError("x", 48001)).code == "wechat_metrics_denied"
+    assert map_wechat_error(WechatMetricsError("x", 61023)).code == "wechat_metrics_denied"
+    assert map_wechat_error(WechatMetricsError("x", 40164)).code == "wechat_ip_not_allowed"
+    assert map_wechat_error(WechatMetricsError("x", 45009)).code == "wechat_rate_limited"
+    assert map_wechat_error(WechatMetricsError("x", 45047)).code == "wechat_rate_limited"
+    fallback = map_wechat_error(WechatMetricsError("x", 0))
+    assert (fallback.code, fallback.status) == ("wechat_metrics_failed", 502)
+
+
+@respx.mock
+async def test_metrics_test_ip_not_allowed(client, db_session):
+    account = await _wechat_account(db_session, meta={})
+    respx.post(TOKEN_URL).mock(return_value=Response(200, json={"access_token": "T0"}))
+    respx.get(SUMMARY_URL).mock(
+        return_value=Response(200, json={"errcode": 40164, "errmsg": "ip"})
+    )
+    resp = await client.post(f"/api/accounts/{account.id}/metrics-test")
+    assert resp.status_code == 409
+    body = resp.json()
+    assert body["code"] == "wechat_ip_not_allowed"
+    assert "白名单" in body["message"]
+    await db_session.refresh(account)
+    assert "metrics_capability" not in account.meta
+
+
+@respx.mock
+async def test_metrics_test_rate_limited(client, db_session):
+    account = await _wechat_account(db_session, meta={})
+    respx.post(TOKEN_URL).mock(return_value=Response(200, json={"access_token": "T0"}))
+    respx.get(SUMMARY_URL).mock(
+        return_value=Response(200, json={"errcode": 45009, "errmsg": "freq"})
+    )
+    resp = await client.post(f"/api/accounts/{account.id}/metrics-test")
+    assert resp.status_code == 429
+    assert resp.json()["code"] == "wechat_rate_limited"
 
 
 async def test_metrics_test_only_wechat(client, db_session):
