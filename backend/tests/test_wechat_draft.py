@@ -143,7 +143,8 @@ def test_render_default_output_unchanged():
 
 
 def test_render_default_prose_is_byte_identical():
-    # 默认 token 下与旧实现的输出逐字节一致（旧实现快照锁定）
+    # 约束口径：纯正文（无表格/代码块/独立图片/分割线）逐字节一致；
+    # 非正文元素按清洗后字节锁定（见下方 test_render_default_elements_snapshot）。
     sample = (
         "# 标题\n\n正文**加粗**与*斜体*，[链接](https://example.com)。"
         "\n\n## 二级\n\n- 一\n- 二\n\n> 引用"
@@ -162,6 +163,70 @@ def test_render_default_prose_is_byte_identical():
         '</blockquote></section>'
     )
     assert render_wechat_html(sample, {}) == expected
+
+
+def test_render_default_elements_snapshot():
+    # 非正文元素按清洗后新字节锁定：表格保留结构、code 保留 language class、
+    # img/hr 为合法 HTML（不再出现旧的 "/ style" 畸形输出）。
+    sample = (
+        "![图](https://example.com/a.png)\n\n"
+        "---\n\n"
+        "```python\nprint(1)\n```\n\n"
+        "| A | B |\n| --- | --- |\n| 1 | 2 |"
+    )
+    expected = (
+        '<section style="font-size:15px;line-height:1.85;color:#374151;word-break:break-word;">'
+        '<p style="margin:0 0 16px;font-size:15px;line-height:1.85;color:#374151;">'
+        '<img alt="图" src="https://example.com/a.png" style="display:block;max-width:100%;'
+        'height:auto;margin:16px auto;border-radius:8px;"></p>\n'
+        '<hr style="border:none;border-top:1px solid #e5e7eb;margin:24px 0;">\n'
+        '<pre style="margin:0 0 16px;padding:14px 16px;background:#f3f4f6;border-radius:8px;'
+        'overflow-x:auto;font-size:13px;line-height:1.6;">'
+        '<code class="language-python" style="font-family:Menlo,Consolas,monospace;'
+        'font-size:13px;background:#f3f4f6;padding:2px 5px;border-radius:4px;color:#be185d;">'
+        "print(1)\n</code></pre>\n"
+        "<table>\n<thead>\n<tr>\n<th>A</th>\n<th>B</th>\n</tr>\n</thead>\n"
+        "<tbody>\n<tr>\n<td>1</td>\n<td>2</td>\n</tr>\n</tbody>\n</table></section>"
+    )
+    html = render_wechat_html(sample, {})
+    assert html == expected
+    # 结构断言：表格不退化、语言 class 保留
+    assert "<table>" in html
+    assert "<tr>" in html
+    assert "<td>" in html
+    assert 'class="language-python"' in html
+    # img/hr 合法：无 void 标签自闭合斜杠残留
+    assert ' / style=' not in html
+    assert html.count("<img ") == 1 and html.count("<hr ") == 1
+    assert 'style="display:block;max-width:100%;' in html
+
+
+def test_render_sanitizer_rejects_unsafe_urls_and_foreign_classes():
+    from app.services.wechat_render import sanitize_wechat_html
+
+    html = sanitize_wechat_html(
+        '<a href="//evil.example/x">协议相对</a>'
+        '<img src="//evil.example/a.png">'
+        '<a href="https://x/\x01">控制字符</a>'
+        '<a href="nm-asset:abc">链接不能用素材前缀</a>'
+        '<img src="nm-asset:abc">'
+        '<code class="language-python">ok</code>'
+        '<code class="language-c++">ok</code>'
+        '<code class="evil">no</code>'
+        '<pre class="language-js">ok</pre>'
+        '<pre class="language-"><bad></pre>'
+    )
+    assert 'href="//evil.example/x"' not in html
+    assert 'src="//evil.example/a.png"' not in html
+    assert "控制字符" in html
+    assert 'href="https://x/\x01"' not in html
+    assert 'href="nm-asset:abc"' not in html
+    assert 'src="nm-asset:abc"' in html
+    assert 'class="language-python"' in html
+    assert 'class="language-c++"' in html
+    assert 'class="evil"' not in html
+    assert 'class="language-js"' in html
+    assert 'class="language-"' not in html
 
 
 def test_render_new_style_tokens_inject_only_when_non_default():
@@ -422,8 +487,8 @@ async def test_wechat_draft_uploads_brand_kit_qr(client, db_session, tmp_path):
                 json={"media_id": "QR", "url": "https://mmbiz.qpic.cn/qr.png"},
             )
         )
-        # 正文图片替换会尝试回源；404 时保留原始微信图床 URL
-        respx.get("https://mmbiz.qpic.cn/qr.png").mock(
+        # 二维码已是微信图床 URL：replace_body_images 会直接跳过，不再回源
+        qr_fetch = respx.get("https://mmbiz.qpic.cn/qr.png").mock(
             return_value=Response(404)
         )
         respx.post(DRAFT_URL).mock(
@@ -436,6 +501,7 @@ async def test_wechat_draft_uploads_brand_kit_qr(client, db_session, tmp_path):
         )
         assert resp.status_code == 200, resp.text
         assert material_route.call_count == 1  # 仅二维码（封面走 thumb_media_id）
+        assert qr_fetch.call_count == 0  # 微信图床 URL 不再二次回源
         article = json.loads(_draft_requests()[0].request.content)["articles"][0]
         assert "扫码关注" in article["content"]
         assert "https://mmbiz.qpic.cn/qr.png" in article["content"]
@@ -445,7 +511,7 @@ async def test_wechat_draft_uploads_brand_kit_qr(client, db_session, tmp_path):
 
 @respx.mock
 async def test_wechat_draft_qr_upload_failure_still_creates_draft(
-    client, db_session, tmp_path
+    client, db_session, tmp_path, caplog
 ):
     from app.main import app
     from app.models.asset import Asset, BrandKit
@@ -492,13 +558,17 @@ async def test_wechat_draft_qr_upload_failure_still_creates_draft(
             return_value=Response(200, json={"media_id": "DRAFT1"})
         )
 
-        resp = await client.post(
-            f"/api/publish/jobs/{job.id}/wechat-draft",
-            json={"theme_id": str(theme.id)},
-        )
+        with caplog.at_level("WARNING", logger="app.api.publish"):
+            resp = await client.post(
+                f"/api/publish/jobs/{job.id}/wechat-draft",
+                json={"theme_id": str(theme.id)},
+            )
         assert resp.status_code == 200, resp.text
         assert draft_route.call_count == 1
         assert material_route.call_count == 1  # 二维码上传失败后不重试
+        # 只记录异常类型，不落 token/secret/错误详情
+        qr_logs = [r.getMessage() for r in caplog.records if r.name == "app.api.publish"]
+        assert qr_logs == ["wechat qr upload skipped (PublishError)"]
         article = json.loads(_draft_requests()[0].request.content)["articles"][0]
         assert "扫码关注" not in article["content"]
         assert "mmbiz.qpic.cn" not in article["content"]

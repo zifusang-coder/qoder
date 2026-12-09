@@ -1,3 +1,4 @@
+import logging
 import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Literal
@@ -52,6 +53,7 @@ from app.skills.registry import SkillRegistry, get_registry
 from app.storage import StorageBackend, StorageError, get_storage
 
 router = APIRouter(prefix="/publish", tags=["publish"])
+logger = logging.getLogger(__name__)
 
 USER_ACTIONS = {"approve", "reject", "cancel", "retry"}
 SYSTEM_ACTIONS = {
@@ -940,7 +942,9 @@ async def create_wechat_draft(
                                 qr_client, qr_token, filename="qr.png", data=qr_bytes
                             )
                         )["url"]
-                except Exception:  # noqa: BLE001 - 装饰失败不阻塞草稿
+                except Exception as exc:  # noqa: BLE001 - 装饰失败不阻塞草稿
+                    # 只记录异常类型：绝不落 token/secret/完整 URL 查询串
+                    logger.warning("wechat qr upload skipped (%s)", type(exc).__name__)
                     qr_url = ""
 
     html = render_wechat_html(version.body, tokens, qr_url=qr_url)

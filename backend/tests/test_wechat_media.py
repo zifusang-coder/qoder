@@ -233,6 +233,37 @@ async def test_replace_body_images_rejects_oversized_download():
 
 
 @respx.mock
+async def test_replace_body_images_skips_wechat_hosted_urls():
+    # 已是微信图床（mmbiz.qpic.cn）的 URL：不下载、不重传、不计入 unreplaced
+    wechat_url = "https://mmbiz.qpic.cn/mmbiz/abc.png"
+    plain_url = "https://cdn.example.com/a.png"
+    html = (
+        f'<p><img src="{wechat_url}" alt="wx"></p>'
+        f'<p><img src="{plain_url}" alt="plain"></p>'
+    )
+    wechat_fetch = respx.get(wechat_url).mock(
+        return_value=Response(200, content=PNG, headers={"Content-Type": "image/png"})
+    )
+    plain_fetch = respx.get(plain_url).mock(
+        return_value=Response(200, content=PNG, headers={"Content-Type": "image/png"})
+    )
+    upload = respx.post(MATERIAL_URL).mock(
+        return_value=Response(200, json={"media_id": "M1", "url": IMG_URL})
+    )
+    async with httpx.AsyncClient() as client:
+        new_html, failed = await replace_body_images(
+            client, "T0", FakeStorage({}), "p1", html
+        )
+    assert failed == []
+    assert wechat_fetch.call_count == 0  # 微信图床 URL 不发起请求
+    assert plain_fetch.call_count == 1
+    assert upload.call_count == 1  # 只处理普通图
+    assert f'src="{wechat_url}"' in new_html  # 原样保留
+    assert f'src="{plain_url}"' not in new_html
+    assert IMG_URL in new_html
+
+
+@respx.mock
 async def test_replace_body_images_matches_src_not_first_single_quotes():
     # src 不是首个属性且用单引号：也要被识别与替换
     html = """<p><img alt="a" class="pic" src='https://cdn.example.com/a.png'></p>"""

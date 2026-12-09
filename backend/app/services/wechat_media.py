@@ -53,6 +53,19 @@ _HEX_HOST_RE = re.compile(r"0x[0-9a-fA-F]+")
 _HEX_COLON_HOST_RE = re.compile(r"[0-9a-fA-F:]+")
 _HEX_PER_OCTET_RE = re.compile(r"0x[0-9a-fA-F]+(?:\.(?:0x[0-9a-fA-F]+|[0-9]+))*")
 
+
+def _is_wechat_image_url(src: str) -> bool:
+    """已经是微信图床的 URL（mmbiz.qpic.cn 或其子域）无需再次回源/上传。"""
+    try:
+        parsed = urlparse(src)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower().strip(".")
+    return host == "mmbiz.qpic.cn" or host.endswith(".mmbiz.qpic.cn")
+
+
 # 数字型 IP 字面量变体（127.1 / 2130706433 / 0x7f000001 / 127.000.000.001、
 # 未加方括号的十六进制冒号串）：ipaddress 解析不了，但操作系统解析器
 # 会把它们当 IP 处理（如映射到 127.0.0.1），一律按不安全字面量拒绝（fail closed）。
@@ -168,6 +181,9 @@ async def replace_body_images(
     mapping: dict[str, str] = {}  # 原 src -> 新 url
     for src in dict.fromkeys(sources):  # 去重保序
         if src.startswith(("data:", "#")):
+            continue
+        if _is_wechat_image_url(src):
+            # 已是微信图床：不下载、不重传，也不计入 unreplaced
             continue
         try:
             if src in prepared:

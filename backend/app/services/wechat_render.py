@@ -39,19 +39,36 @@ DEFAULT_TOKENS = {
 _ALLOWED_TAGS = {
     "h1", "h2", "h3", "p", "ul", "ol", "li", "blockquote", "pre", "code",
     "strong", "em", "del", "a", "img", "hr", "br",
+    # markdown extra 表格：保留结构，避免退化为散文本
+    "table", "thead", "tbody", "tfoot", "tr", "th", "td",
 }
 _DANGEROUS_BLOCKS = ("script", "style", "iframe", "object", "embed", "svg", "math")
-_ATTRS = {"a": ("href", "title"), "img": ("src", "alt", "title")}
+_ATTRS = {
+    "a": ("href", "title"),
+    "img": ("src", "alt", "title"),
+    "code": ("class",),
+    "pre": ("class",),
+}
 # 允许 http(s)、mailto、批次 3 的 nm-asset 素材引用、站内绝对/相对路径与锚点
 _SAFE_URL = re.compile(
     r"^(?:https?:|mailto:|nm-asset:|\/|#)", re.IGNORECASE
 )
 _ATTR_RE = re.compile(r'([a-zA-Z-]+)\s*=\s*"([^"]*)"')
 _HTTP_URL = re.compile(r"^https?://", re.IGNORECASE)
+_LANGUAGE_CLASS = re.compile(r"^language-[A-Za-z0-9_+-]+$")
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 
-def _safe_url(value: str) -> bool:
-    return _SAFE_URL.match(value.replace("\x00", "").strip()) is not None
+def _safe_url(value: str, *, allow_nm_asset: bool = False) -> bool:
+    cleaned = value.strip()
+    if _CONTROL_CHARS.search(cleaned):
+        return False
+    # 拒绝协议相对 URL（//host），避免绕过协议白名单
+    if cleaned.startswith("//"):
+        return False
+    if cleaned.lower().startswith("nm-asset:"):
+        return allow_nm_asset
+    return _SAFE_URL.match(cleaned) is not None
 
 
 def sanitize_wechat_html(html_text: str) -> str:
@@ -84,7 +101,11 @@ def sanitize_wechat_html(html_text: str) -> str:
             attr, value = attr_match.group(1).lower(), attr_match.group(2)
             if attr not in allowed or attr in seen:
                 continue
-            if attr in {"href", "src"} and not _safe_url(value):
+            if attr in {"href", "src"} and not _safe_url(
+                value, allow_nm_asset=(name == "img" and attr == "src")
+            ):
+                continue
+            if attr == "class" and not _LANGUAGE_CLASS.fullmatch(value):
                 continue
             seen.add(attr)
             kept += f' {attr}="{value}"'
