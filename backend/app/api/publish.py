@@ -906,7 +906,44 @@ async def create_wechat_draft(
     if account is None or account.status != "active":
         raise AppError("account_inactive", "账号已停用", 409)
 
-    html = render_wechat_html(version.body, tokens)
+    # 二维码取品牌套件 qr_asset_id，上传微信图床后注入渲染器；
+    # 任一步失败只省略二维码，不阻塞草稿。
+    qr_url = ""
+    if tokens.get("showQr") == "on":
+        from app.models.asset import BrandKit
+
+        kit = (
+            await session.execute(
+                select(BrandKit).where(BrandKit.tenant_id == user.tenant_id)
+            )
+        ).scalar_one_or_none()
+        if kit is not None and kit.qr_asset_id is not None:
+            qr_asset = (
+                await session.execute(
+                    select(Asset).where(
+                        Asset.id == kit.qr_asset_id,
+                        Asset.tenant_id == user.tenant_id,
+                        Asset.deleted_at.is_(None),
+                    )
+                )
+            ).scalar_one_or_none()
+            if qr_asset is not None:
+                try:
+                    qr_bytes = storage.read_asset(user.tenant_id, qr_asset.storage_key)
+                    qr_creds = load_credential(
+                        account, ("app_id", "app_secret"), label="公众号"
+                    )
+                    async with httpx.AsyncClient() as qr_client:
+                        qr_token = await stable_access_token(qr_client, qr_creds)
+                        qr_url = (
+                            await upload_image(
+                                qr_client, qr_token, filename="qr.png", data=qr_bytes
+                            )
+                        )["url"]
+                except Exception:  # noqa: BLE001 - 装饰失败不阻塞草稿
+                    qr_url = ""
+
+    html = render_wechat_html(version.body, tokens, qr_url=qr_url)
     cover_path = version.meta.get("cover") if isinstance(version.meta, dict) else None
 
     asset_bytes: dict[str, bytes] = {}

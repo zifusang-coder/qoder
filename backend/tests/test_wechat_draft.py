@@ -135,6 +135,146 @@ def test_render_wechat_html_custom_tokens():
     assert "color:#0f766e" in html
 
 
+def test_render_default_output_unchanged():
+    html = render_wechat_html("# 标题\n\n正文", {})
+    assert "text-indent" not in html
+    assert "box-shadow" not in html
+    assert "扫码关注" not in html
+
+
+def test_render_default_prose_is_byte_identical():
+    # 默认 token 下与旧实现的输出逐字节一致（旧实现快照锁定）
+    sample = (
+        "# 标题\n\n正文**加粗**与*斜体*，[链接](https://example.com)。"
+        "\n\n## 二级\n\n- 一\n- 二\n\n> 引用"
+    )
+    expected = (
+        '<section style="font-size:15px;line-height:1.85;color:#374151;word-break:break-word;">'
+        '<h1 style="margin:32px 0 16px;font-size:24px;font-weight:700;line-height:1.4;color:#111827;">标题</h1>\n'
+        '<p style="margin:0 0 16px;font-size:15px;line-height:1.85;color:#374151;">正文<strong>加粗</strong>与<em>斜体</em>，<a href="https://example.com" style="color:#2563eb;text-decoration:none;border-bottom:1px solid #bfdbfe;">链接</a>。</p>\n'
+        '<h2 style="margin:28px 0 14px;font-size:21px;font-weight:700;line-height:1.4;color:#111827;">二级</h2>\n'
+        '<ul style="margin:0 0 16px;padding-left:22px;">\n'
+        '<li style="margin:0 0 8px;font-size:15px;line-height:1.85;color:#374151;">一</li>\n'
+        '<li style="margin:0 0 8px;font-size:15px;line-height:1.85;color:#374151;">二</li>\n'
+        '</ul>\n'
+        '<blockquote style="margin:0 0 16px;padding:12px 16px;border-left:3px solid #93c5fd;background:#f8fafc;color:#475569;">\n'
+        '<p style="margin:0 0 16px;font-size:15px;line-height:1.85;color:#374151;">引用</p>\n'
+        '</blockquote></section>'
+    )
+    assert render_wechat_html(sample, {}) == expected
+
+
+def test_render_new_style_tokens_inject_only_when_non_default():
+    default = render_wechat_html("正文", {})
+    assert "margin:0 0 16px;" in default
+
+    spaced = render_wechat_html(
+        "正文", {"paragraphSpacing": "24px", "firstLineIndent": "2em"}
+    )
+    assert "margin:0 0 24px;" in spaced
+    assert "text-indent:2em;" in spaced
+
+    card = render_wechat_html("> 引用", {"blockquoteStyle": "card"})
+    assert "border-left" not in card
+    assert "border-radius:8px;" in card
+    assert "border-left:3px solid #93c5fd;" in render_wechat_html("> 引用", {})
+
+    dashed = render_wechat_html("---", {"dividerStyle": "dashed"})
+    assert "border-top:1px dashed #cbd5e1;" in dashed
+    none = render_wechat_html("---", {"dividerStyle": "none"})
+    assert "border:none;margin:24px 0;" in none
+    assert "border-top:1px solid #e5e7eb;" in render_wechat_html("---", {})
+
+    styled = render_wechat_html(
+        "![图](https://x/1.png)\n\n*图注*",
+        {"imageShadow": "soft", "captionFontSize": "13px", "captionColor": "#64748b"},
+    )
+    assert "box-shadow:0 4px 14px rgba(15,23,42,0.12);" in styled
+    assert "font-size:13px;color:#64748b;" in styled
+
+
+def test_render_sanitizes_raw_html_and_components():
+    html = render_wechat_html(
+        "<script>alert(1)</script>\n\n<img src=\"javascript:alert(1)\">\n\n正文",
+        {},
+    )
+    assert "<script" not in html
+    assert "javascript:" not in html
+    assert "正文" in html
+
+
+def test_render_strips_event_handlers_and_dangerous_blocks():
+    from app.services.wechat_render import sanitize_wechat_html
+
+    html = render_wechat_html(
+        '<a href="javascript:alert(1)" onclick="x()">x</a>\n\n'
+        '<img src="https://x/a.png" onerror="alert(1)">\n\n'
+        '<iframe src="https://evil"></iframe>',
+        {},
+    )
+    assert "onclick" not in html
+    assert "onerror" not in html
+    assert "<iframe" not in html
+    assert 'src="https://x/a.png"' in html
+
+    stripped = sanitize_wechat_html(
+        '<style>body{}</style><p onclick="x">ok</p><!-- c -->'
+    )
+    assert "<style" not in stripped
+    assert "onclick" not in stripped
+    assert "<!--" not in stripped
+    assert "<p>ok</p>" in stripped
+
+
+def test_render_keeps_nm_asset_images():
+    asset_id = str(uuid.uuid4())
+    html = render_wechat_html(f"![素材](nm-asset:{asset_id})", {})
+    assert f'src="nm-asset:{asset_id}"' in html
+
+
+def test_render_components_with_qr():
+    html = render_wechat_html(
+        "正文",
+        {
+            "followGuide": "on",
+            "followGuideText": "新媒体研究所",
+            "showQr": "on",
+            "showRelatedPosts": "on",
+            "relatedPostsTitle": "往期推荐",
+        },
+        qr_url="https://mmbiz.qpic.cn/qr.png",
+    )
+    assert "新媒体研究所" in html
+    assert "https://mmbiz.qpic.cn/qr.png" in html
+    assert "往期推荐" in html
+
+
+def test_render_components_off_by_default_and_qr_requires_http():
+    assert "扫码关注" not in render_wechat_html("正文", {})
+    unsafe = render_wechat_html(
+        "正文", {"showQr": "on"}, qr_url="javascript:alert(1)"
+    )
+    assert "javascript:" not in unsafe
+    assert "扫码关注" not in unsafe
+
+
+def test_render_escapes_component_text_tokens():
+    html = render_wechat_html(
+        "正文",
+        {
+            "followGuide": "on",
+            "followGuideText": "<script>alert(1)</script>",
+            "showRelatedPosts": "on",
+            "relatedPostsTitle": "<img src=x onerror=alert(1)>",
+        },
+        qr_url="https://mmbiz.qpic.cn/qr.png",
+    )
+    assert "<script" not in html
+    assert "&lt;script&gt;" in html
+    assert "<img src=x" not in html
+    assert "&lt;img src=x" in html
+
+
 # --- endpoint ---------------------------------------------------------------
 
 
@@ -234,6 +374,186 @@ async def test_wechat_draft_with_theme_tokens(client, db_session, tmp_path):
         assert "font-size:17px" in article["content"]
         assert "color:#0f766e" in article["content"]
         assert "font-size:15px" not in article["content"]
+    finally:
+        app.dependency_overrides.pop(get_storage, None)
+
+
+@respx.mock
+async def test_wechat_draft_uploads_brand_kit_qr(client, db_session, tmp_path):
+    from app.main import app
+    from app.models.asset import Asset, BrandKit
+    from app.storage import LocalStorage, get_storage
+
+    storage = LocalStorage(tmp_path)
+    png = b"\x89PNGfake"
+    qr_asset = Asset(
+        tenant_id=DEFAULT_TENANT_ID,
+        kind="image",
+        title="二维码",
+        filename="qr.png",
+        mime="image/png",
+        size=len(png),
+        checksum="a" * 64,
+        storage_key=storage.save_asset(DEFAULT_TENANT_ID, "qr.png", png),
+    )
+    db_session.add(qr_asset)
+    await db_session.flush()
+    db_session.add(
+        BrandKit(tenant_id=DEFAULT_TENANT_ID, qr_asset_id=qr_asset.id)
+    )
+    theme = WechatTheme(
+        tenant_id=DEFAULT_TENANT_ID, name="二维码主题", tokens={"showQr": "on"}
+    )
+    db_session.add(theme)
+    await db_session.commit()
+
+    account = await _seed_account(
+        db_session, meta={"author": "作者甲", "thumb_media_id": "T0"}
+    )
+    job = await _seed_job(db_session, account_id=account.id, meta={})
+    app.dependency_overrides[get_storage] = lambda: storage
+    try:
+        respx.post(TOKEN_URL).mock(
+            return_value=Response(200, json={"access_token": "T0"})
+        )
+        material_route = respx.post(MATERIAL_URL).mock(
+            return_value=Response(
+                200,
+                json={"media_id": "QR", "url": "https://mmbiz.qpic.cn/qr.png"},
+            )
+        )
+        # 正文图片替换会尝试回源；404 时保留原始微信图床 URL
+        respx.get("https://mmbiz.qpic.cn/qr.png").mock(
+            return_value=Response(404)
+        )
+        respx.post(DRAFT_URL).mock(
+            return_value=Response(200, json={"media_id": "DRAFT1"})
+        )
+
+        resp = await client.post(
+            f"/api/publish/jobs/{job.id}/wechat-draft",
+            json={"theme_id": str(theme.id)},
+        )
+        assert resp.status_code == 200, resp.text
+        assert material_route.call_count == 1  # 仅二维码（封面走 thumb_media_id）
+        article = json.loads(_draft_requests()[0].request.content)["articles"][0]
+        assert "扫码关注" in article["content"]
+        assert "https://mmbiz.qpic.cn/qr.png" in article["content"]
+    finally:
+        app.dependency_overrides.pop(get_storage, None)
+
+
+@respx.mock
+async def test_wechat_draft_qr_upload_failure_still_creates_draft(
+    client, db_session, tmp_path
+):
+    from app.main import app
+    from app.models.asset import Asset, BrandKit
+    from app.storage import LocalStorage, get_storage
+
+    storage = LocalStorage(tmp_path)
+    png = b"\x89PNGfake"
+    qr_asset = Asset(
+        tenant_id=DEFAULT_TENANT_ID,
+        kind="image",
+        title="二维码",
+        filename="qr.png",
+        mime="image/png",
+        size=len(png),
+        checksum="b" * 64,
+        storage_key=storage.save_asset(DEFAULT_TENANT_ID, "qr.png", png),
+    )
+    db_session.add(qr_asset)
+    await db_session.flush()
+    db_session.add(
+        BrandKit(tenant_id=DEFAULT_TENANT_ID, qr_asset_id=qr_asset.id)
+    )
+    theme = WechatTheme(
+        tenant_id=DEFAULT_TENANT_ID, name="二维码主题", tokens={"showQr": "on"}
+    )
+    db_session.add(theme)
+    await db_session.commit()
+
+    account = await _seed_account(
+        db_session, meta={"author": "作者甲", "thumb_media_id": "T0"}
+    )
+    job = await _seed_job(db_session, account_id=account.id, meta={})
+    app.dependency_overrides[get_storage] = lambda: storage
+    try:
+        respx.post(TOKEN_URL).mock(
+            return_value=Response(200, json={"access_token": "T0"})
+        )
+        material_route = respx.post(MATERIAL_URL).mock(
+            return_value=Response(
+                200, json={"errcode": 40001, "errmsg": "invalid credential"}
+            )
+        )
+        draft_route = respx.post(DRAFT_URL).mock(
+            return_value=Response(200, json={"media_id": "DRAFT1"})
+        )
+
+        resp = await client.post(
+            f"/api/publish/jobs/{job.id}/wechat-draft",
+            json={"theme_id": str(theme.id)},
+        )
+        assert resp.status_code == 200, resp.text
+        assert draft_route.call_count == 1
+        assert material_route.call_count == 1  # 二维码上传失败后不重试
+        article = json.loads(_draft_requests()[0].request.content)["articles"][0]
+        assert "扫码关注" not in article["content"]
+        assert "mmbiz.qpic.cn" not in article["content"]
+    finally:
+        app.dependency_overrides.pop(get_storage, None)
+
+
+@respx.mock
+async def test_wechat_draft_qr_skips_missing_asset(client, db_session, tmp_path):
+    from datetime import UTC, datetime
+
+    from app.main import app
+    from app.models.asset import Asset, BrandKit
+    from app.storage import LocalStorage, get_storage
+
+    storage = LocalStorage(tmp_path)
+    png = b"\x89PNGfake"
+    qr_asset = Asset(
+        tenant_id=DEFAULT_TENANT_ID,
+        kind="image",
+        title="已删二维码",
+        filename="qr-gone.png",
+        mime="image/png",
+        size=len(png),
+        checksum="c" * 64,
+        storage_key=storage.save_asset(DEFAULT_TENANT_ID, "qr-gone.png", png),
+        deleted_at=datetime.now(UTC),
+    )
+    db_session.add(qr_asset)
+    await db_session.flush()
+    db_session.add(
+        BrandKit(tenant_id=DEFAULT_TENANT_ID, qr_asset_id=qr_asset.id)
+    )
+    theme = WechatTheme(
+        tenant_id=DEFAULT_TENANT_ID, name="二维码主题", tokens={"showQr": "on"}
+    )
+    db_session.add(theme)
+    await db_session.commit()
+
+    account = await _seed_account(
+        db_session, meta={"author": "作者甲", "thumb_media_id": "T0"}
+    )
+    job = await _seed_job(db_session, account_id=account.id, meta={})
+    app.dependency_overrides[get_storage] = lambda: storage
+    try:
+        material_route, draft_route = _mock_wechat_ok()
+        resp = await client.post(
+            f"/api/publish/jobs/{job.id}/wechat-draft",
+            json={"theme_id": str(theme.id)},
+        )
+        assert resp.status_code == 200, resp.text
+        assert material_route.call_count == 0  # 二维码素材缺失，不上传任何素材
+        assert draft_route.call_count == 1
+        article = json.loads(_draft_requests()[0].request.content)["articles"][0]
+        assert "扫码关注" not in article["content"]
     finally:
         app.dependency_overrides.pop(get_storage, None)
 
