@@ -407,3 +407,18 @@
 2. 是否允许在账号设置中开启 `publish_mode=freepublish`（默认关闭，开启后仍由人工确认触发）。
 3. 生产服务器 cron 与备份目录需要 `sudo`；由用户确认后我提供命令或代为执行。
 4. 品牌套件首次配置需要 Logo 与公众号二维码图片（可后补）。
+
+### 批次 4 验收结论
+
+**本地已验证：**
+
+- 后端全量 pytest 1850 passed / 5 skipped，ruff clean；前端 vitest 483 tests 全绿，`npm run build` 成功。
+- Alembic 迁移往返（临时库）：`upgrade head` → `downgrade b3a4c5d6e7f8` → `upgrade head` 成功，`wechat_articles` / `wechat_comments` 表存在。
+- PostgreSQL advisory lock 双并发冒烟：两任务严格串行（serialized True）；SQLite 走进程内锁。
+- 浏览器（本地新栈）：登录；留言页空态；`comment-test` 在无文章时的提示；手动关联无 `msg_data_id` 时文章落库且能力为 `unavailable`、开启/关闭留言按钮禁用并有说明；账号 `publish_mode` 由 `freepublish` 改回 `draft` 的 PATCH 往返成功且保留其它 meta 键；分析页刷新遇到 `40164` 返回映射文案（HTTP 200，无裸 500）。
+- 富主题预览：渲染顶部关注引导（「点击上方蓝字关注「关注我们，获取更多行业洞察」」）与「往期推荐」占位；未配置二维码时提示「未配置二维码，预览不含二维码」；通过品牌套件 API 绑定 `qr_asset_id` 后预览渲染 160×160 二维码图、提示消失；「另存为主题」POST 201 成功并出现在下拉列表。
+
+**未验证（需真实公众号环境）：**
+
+- 真实公众号留言读写（回复、精选/取消、删除、留言开关、同步）与 `freepublish` 真实发布流程**未验证**。所需环境步骤：1）将服务器出口 IP 加入公众号后台白名单；2）公众号开通留言接口权限；3）准备一篇可操作的已发布文章（或授权测试账号发布一篇）。
+- headless 浏览器下「复制到公众号」的剪贴板写入与富文本全量对齐**未验证**。UI 已有降级提示（「复制失败，请展开排版预览或显示 HTML 源码后手动复制」），验收时以 HTML 源码路径人工核对为准。
