@@ -22,6 +22,16 @@ const ERROR_CODES = [
   "wechat_comment_no_article",
 ];
 
+const ERROR_HINTS: Record<string, string> = {
+  wechat_comment_unsupported: "不支持留言",
+  wechat_ip_not_allowed: "白名单",
+  wechat_rate_limited: "稍后重试",
+  wechat_metrics_denied: "权限不足",
+  wechat_metrics_failed: "调用失败",
+  wechat_comment_failed: "留言接口调用失败",
+  wechat_comment_no_article: "关联文章",
+};
+
 describe("wechat comments helpers", () => {
   it("labels capability states", () => {
     expect(capabilityHint("unavailable")).toContain("不可用");
@@ -44,9 +54,11 @@ describe("wechat comments helpers", () => {
 
   it("maps every backend error code to actionable copy", () => {
     expect(Object.keys(ERROR_COPY).sort()).toEqual([...ERROR_CODES].sort());
+    expect(Object.keys(ERROR_HINTS).sort()).toEqual([...ERROR_CODES].sort());
     for (const code of ERROR_CODES) {
       const copy = wechatErrorText(new ApiError(409, code, "x"));
-      expect(copy.length).toBeGreaterThan(6);
+      // 逐码锁定关键词，避免只靠长度判断文案是否退化。
+      expect(copy).toContain(ERROR_HINTS[code]);
       // 面向运营的文案：不提 token / access_token。
       expect(copy.toLowerCase()).not.toContain("token");
     }

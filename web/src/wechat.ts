@@ -9,12 +9,20 @@ import {
 const ALLOWED_TAGS = new Set([
   "h1", "h2", "h3", "p", "ul", "ol", "li", "blockquote", "pre", "code",
   "strong", "em", "del", "a", "img", "hr", "br",
+  // GFM tables: keep the structure instead of degrading to loose text.
+  "table", "thead", "tbody", "tfoot", "tr", "th", "td",
 ]);
 
+// `class` is only ever accepted on code/pre and only as a `language-*` hint,
+// mirroring backend/app/services/wechat_render.py (`_LANGUAGE_CLASS`).
 const ALLOWED_ATTRS: Record<string, string[]> = {
   a: ["href", "title"],
   img: ["src", "alt", "title"],
+  code: ["class"],
+  pre: ["class"],
 };
+
+const LANGUAGE_CLASS = /^language-[A-Za-z0-9_+-]+$/;
 
 // With the default tokens this must reproduce the former STYLES constants
 // byte for byte (locked by wechatThemeTokens.test.ts); only the token-driven
@@ -89,6 +97,7 @@ function sanitizeAttributes(tagName: string, rawAttrs: string): string {
     if (attr === "href" || attr === "src") {
       if (!isSafeUrl(value, tagName === "img" && attr === "src")) continue;
     }
+    if (attr === "class" && !LANGUAGE_CLASS.test(value)) continue;
     seen.add(attr);
     attrs += ` ${attr}="${value}"`;
   }

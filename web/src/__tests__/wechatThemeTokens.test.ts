@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
 import { sanitizeWechatHtml, markdownToWechat } from "../wechat";
+import {
+  WECHAT_ALLOWED_ATTR,
+  WECHAT_ALLOWED_TAGS,
+} from "../components/PlatformPreview";
 import { BUILTIN_THEMES, DEFAULTS, resolveTokens } from "../wechatThemes";
 
 const TOKEN_KEYS = [
@@ -26,13 +30,25 @@ const TOKEN_KEYS = [
   "showRelatedPosts",
 ];
 
-// Byte-for-byte output captured from the pre-extension implementation. With
-// all components off the new tokens must not perturb a single character.
+// Byte-for-byte output captured from the pre-extension implementation. This
+// baseline covers the pure-body markdown only (no tables / fenced code); the
+// structural elements added later are byte-locked separately below, matching
+// the backend T7 whitelist in backend/app/services/wechat_render.py.
 const BASELINE_MARKDOWN =
   "# 标题\n\n正文 **粗**\n\n- 一\n- 二\n\n> 引用\n\n---\n\n`code`\n\n![图](https://example.com/a.png)";
 
 const BASELINE_HTML =
   '<section style="font-size:15px;line-height:1.85;color:#374151;word-break:break-word;"><h1 style="margin:32px 0 16px;font-size:24px;font-weight:700;line-height:1.4;color:#111827;">标题</h1>\n<p style="margin:0 0 16px;font-size:15px;line-height:1.85;color:#374151;">正文 <strong>粗</strong></p>\n<ul style="margin:0 0 16px;padding-left:22px;">\n<li style="margin:0 0 8px;font-size:15px;line-height:1.8;color:#374151;">一</li>\n<li style="margin:0 0 8px;font-size:15px;line-height:1.8;color:#374151;">二</li>\n</ul>\n<blockquote style="margin:0 0 16px;padding:12px 16px;border-left:3px solid #93c5fd;background:#f8fafc;color:#475569;">\n<p style="margin:0 0 16px;font-size:15px;line-height:1.85;color:#374151;">引用</p>\n</blockquote>\n<hr style="border:none;border-top:1px solid #e5e7eb;margin:24px 0;">\n<p style="margin:0 0 16px;font-size:15px;line-height:1.85;color:#374151;"><code style="font-family:Menlo,Consolas,monospace;font-size:13px;background:#f3f4f6;padding:2px 5px;border-radius:4px;color:#be185d;">code</code></p>\n<p style="margin:0 0 16px;font-size:15px;line-height:1.85;color:#374151;"><img src="https://example.com/a.png" alt="图" style="display:block;max-width:100%;height:auto;margin:16px auto;border-radius:8px;"></p>\n</section>';
+
+// Structural, non-body elements are locked to the new sanitizer bytes, in line
+// with backend T7. Tables stay unstyled (no entries in buildStyles), so the
+// only change versus pre-fix is that the structure survives instead of being
+// flattened to text.
+const TABLE_HTML =
+  '<section style="font-size:15px;line-height:1.85;color:#374151;word-break:break-word;"><table>\n<thead>\n<tr>\n<th>列一</th>\n<th>列二</th>\n</tr>\n</thead>\n<tbody><tr>\n<td>甲</td>\n<td>乙</td>\n</tr>\n</tbody></table>\n</section>';
+
+const FENCE_HTML =
+  '<section style="font-size:15px;line-height:1.85;color:#374151;word-break:break-word;"><pre style="margin:0 0 16px;padding:14px 16px;background:#f3f4f6;border-radius:8px;overflow-x:auto;font-size:13px;line-height:1.6;"><code class="language-python" style="font-family:Menlo,Consolas,monospace;font-size:13px;background:#f3f4f6;padding:2px 5px;border-radius:4px;color:#be185d;">print(1)\n</code></pre>\n</section>';
 
 describe("theme token extensions", () => {
   it("exposes all twenty token keys with documented defaults", () => {
@@ -137,6 +153,40 @@ describe("theme token extensions", () => {
   });
 });
 
+describe("gfm tables and code language classes", () => {
+  it("keeps the table structure byte for byte under default tokens", () => {
+    const html = markdownToWechat("| 列一 | 列二 |\n| --- | --- |\n| 甲 | 乙 |");
+    expect(html).toBe(TABLE_HTML);
+    expect(html).toContain("<table>");
+    expect(html).toContain("<tr>");
+    expect(html).toContain("<td>甲</td>");
+    expect(html).not.toContain("&lt;table&gt;");
+  });
+
+  it("keeps the language class on fenced code", () => {
+    const html = markdownToWechat("```python\nprint(1)\n```");
+    expect(html).toBe(FENCE_HTML);
+    expect(html).toContain('class="language-python"');
+  });
+
+  it("drops classes that are not language-* hints", () => {
+    const html = markdownToWechat('<pre class="evil">x</pre>');
+    expect(html).not.toContain('class="evil"');
+    expect(html).not.toContain("evil");
+    expect(html).toContain("<pre style=");
+    // Only the strict language-* form survives, on code/pre only.
+    expect(
+      sanitizeWechatHtml('<code class="language-python">x</code>'),
+    ).toBe('<code class="language-python">x</code>');
+    expect(
+      sanitizeWechatHtml('<code class="evil language-python">x</code>'),
+    ).toBe("<code>x</code>");
+    expect(
+      sanitizeWechatHtml('<span class="language-python">x</span>'),
+    ).toBe("x");
+  });
+});
+
 describe("wechat guide components", () => {
   it("renders the follow guide before the body with escaped text", () => {
     const html = markdownToWechat(
@@ -148,6 +198,15 @@ describe("wechat guide components", () => {
     );
     expect(html).toContain("&lt;b&gt;号&lt;/b&gt;");
     expect(html.indexOf("点击上方蓝字")).toBeLessThan(html.indexOf("正文"));
+  });
+
+  it("escapes apostrophes in guide text like Python html.escape", () => {
+    const html = markdownToWechat("正文", {
+      followGuide: "on",
+      followGuideText: "O'Reilly",
+    });
+    expect(html).toContain("O&#x27;Reilly");
+    expect(html).not.toContain("O'Reilly");
   });
 
   it("falls back to the generic follow copy when text is empty", () => {
@@ -250,5 +309,21 @@ describe("sanitizer parity with backend", () => {
     expect(
       sanitizeWechatHtml('<a href="HTTPS://example.com">ok</a>'),
     ).toContain('href="HTTPS://example.com"');
+  });
+
+  it("keeps tables and language classes through the preview sink whitelist", () => {
+    for (const tag of ["table", "thead", "tbody", "tfoot", "tr", "th", "td"]) {
+      expect(WECHAT_ALLOWED_TAGS).toContain(tag);
+    }
+    // `class` must survive DOMPurify, but only because the first sanitizer
+    // already collapsed it to language-*; event handler attrs stay banned.
+    expect(WECHAT_ALLOWED_ATTR).toContain("class");
+    expect(WECHAT_ALLOWED_ATTR).not.toContain("onclick");
+    const cleaned = sanitizeWechatHtml(
+      '<table><tbody><tr><td><code class="language-python">x</code></td></tr></tbody></table>',
+    );
+    expect(cleaned).toContain("<table>");
+    expect(cleaned).toContain("<td>");
+    expect(cleaned).toContain('class="language-python"');
   });
 });

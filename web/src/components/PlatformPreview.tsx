@@ -25,10 +25,18 @@ interface CustomWechatTheme {
 }
 
 // Same element whitelist as the C1 wechat sanitizer, plus the styled root
-// <section> that markdownToWechat wraps the article body in.
-const WECHAT_ALLOWED_TAGS = [
+// <section> that markdownToWechat wraps the article body in and the GFM table
+// structure the sanitizer now preserves.
+export const WECHAT_ALLOWED_TAGS = [
   "section", "h1", "h2", "h3", "p", "ul", "ol", "li", "blockquote", "pre",
   "code", "strong", "em", "del", "a", "img", "hr", "br",
+  "table", "thead", "tbody", "tfoot", "tr", "th", "td",
+];
+
+// `class` survives only because markdownToWechat/sanitizeWechatHtml already
+// reduced it to a language-* hint on code/pre. Never add style/on* here.
+export const WECHAT_ALLOWED_ATTR = [
+  "href", "src", "alt", "title", "style", "class",
 ];
 
 function useCoverUrl(projectId: string, path: string | null): string {
@@ -171,7 +179,7 @@ export default function PlatformPreview({
       platform === "wechat" && wechatHtml
         ? DOMPurify.sanitize(wechatHtml, {
             ALLOWED_TAGS: WECHAT_ALLOWED_TAGS,
-            ALLOWED_ATTR: ["href", "src", "alt", "title", "style"],
+            ALLOWED_ATTR: WECHAT_ALLOWED_ATTR,
           })
         : "",
     [platform, wechatHtml],
