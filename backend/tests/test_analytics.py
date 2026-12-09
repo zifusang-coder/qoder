@@ -1227,3 +1227,65 @@ async def test_analytics_refresh_all_audits_all_flag(client, db_session):
     ).scalars().one()
     assert audit.resource_id == "all"
     assert audit.detail == {"account_id": None, "all": True}
+
+
+async def test_analytics_refresh_isolates_unexpected_failure(
+    client, db_session, monkeypatch
+):
+    """首个账号抛非 WechatMetricsError 异常时，后续账号仍需继续回收。
+
+    回归：失败分支 rollback 会让会话内 ORM 实例过期，旧实现下一轮
+    `str(account.id)` 同步懒加载抛 MissingGreenlet，整批 500。
+    """
+    from app.api import analytics as analytics_api
+    from app.models.publish import PlatformAccount
+    from app.security import encrypt_secret
+
+    secret = "sk-live-should-not-leak"
+    failing = PlatformAccount(
+        tenant_id=DEFAULT_TENANT_ID,
+        platform="wechat",
+        name="失败号",
+        credential_enc=encrypt_secret(json.dumps({"app_id": "a", "app_secret": "s"})),
+        status="active",
+        meta={},
+    )
+    healthy = PlatformAccount(
+        tenant_id=DEFAULT_TENANT_ID,
+        platform="wechat",
+        name="正常号",
+        credential_enc=encrypt_secret(json.dumps({"app_id": "b", "app_secret": "t"})),
+        status="active",
+        meta={},
+    )
+    db_session.add_all([failing, healthy])
+    await db_session.commit()
+    failing_id, healthy_id = str(failing.id), str(healthy.id)
+
+    calls: list[str] = []
+
+    async def fake_refresh(session, account, *, now, days=7):
+        target = str(account.id)
+        calls.append(target)
+        if target == failing_id:
+            raise RuntimeError(f"boom {secret}")
+        return {"denied": False, "fetched": 3, "matched": 2, "unmatched": 1}
+
+    monkeypatch.setattr(analytics_api, "refresh_account_metrics", fake_refresh)
+
+    resp = await client.post("/api/analytics/refresh", json={})
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert len(body) == 2
+    by_id = {item["account_id"]: item for item in body}
+    assert by_id[failing_id]["ok"] is False
+    assert by_id[failing_id]["error_code"] == "wechat_metrics_failed"
+    assert by_id[healthy_id]["ok"] is True
+    assert by_id[healthy_id]["fetched"] == 3
+    # 第二个账号在失败回滚之后仍被真实调用（顺序与查询结果一致）
+    assert calls == [failing_id, healthy_id]
+    # 通用失败结果不透传原始异常文本，避免泄露内部细节
+    assert secret not in resp.text
+    assert "RuntimeError" not in resp.text
+    assert "boom" not in resp.text

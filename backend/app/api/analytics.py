@@ -674,8 +674,21 @@ async def refresh_metrics(
         raise AppError("account_not_found", "公众号账号不存在", 404)
     results: list[RefreshResult] = []
     now = datetime.now(UTC)
-    for account in accounts:
-        target_id = str(account.id)
+    # 循环前快照 ID：中途 rollback 会让会话内实例全部过期，
+    # 之后一律按主键重载，绝不再触碰快照里的 ORM 实例，避免同步懒加载
+    # 抛 MissingGreenlet 导致整批 500。
+    targets = [(str(account.id), account.id) for account in accounts]
+    for target_id, target_key in targets:
+        account = await session.get(PlatformAccount, target_key)
+        if account is None:
+            results.append(
+                RefreshResult(
+                    account_id=target_id,
+                    ok=False,
+                    error_code="wechat_metrics_failed",
+                )
+            )
+            continue
         try:
             data = await refresh_account_metrics(session, account, now=now)
         except WechatMetricsError as exc:
@@ -691,7 +704,14 @@ async def refresh_metrics(
             )
             continue
         except Exception:  # noqa: BLE001 - 单账号失败不阻断整批刷新
+            # 回滚丢弃该账号未完成的写入；会话内实例随之过期，
+            # 下一轮循环会按主键重载账号后再调用。失败结果只给通用
+            # 错误码，不透传原始异常文本（避免泄露内部细节）。
             await session.rollback()
+            if account_id is not None:
+                raise AppError(
+                    "wechat_metrics_failed", "公众号数据回收失败，请稍后重试", 502
+                ) from None
             results.append(
                 RefreshResult(
                     account_id=target_id,
