@@ -95,6 +95,16 @@ describe("wechat meta payload", () => {
   it("falls back to draft publish mode when stored meta is missing", () => {
     expect(wechatMetaForm(null).publish_mode).toBe("draft");
   });
+
+  it("normalizes a blank or unknown publish_mode to draft", () => {
+    expect(wechatMetaForm({ publish_mode: "" }).publish_mode).toBe("draft");
+    expect(wechatMetaForm({ publish_mode: "review" }).publish_mode).toBe(
+      "draft",
+    );
+    expect(wechatMetaForm({ publish_mode: "freepublish" }).publish_mode).toBe(
+      "freepublish",
+    );
+  });
 });
 
 describe("comment capability label", () => {

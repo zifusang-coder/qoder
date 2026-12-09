@@ -519,7 +519,9 @@ export default function Publish() {
       setFeedback({
         jobId: job.id,
         kind: "error",
-        text: "主题不存在，请重新选择主题后再另存",
+        text: wechatThemes.isFetching
+          ? "主题列表加载中，请稍后再试"
+          : "主题不存在，请重新选择主题后再另存",
       });
       return;
     }

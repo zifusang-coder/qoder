@@ -73,6 +73,10 @@ export function wechatMetaForm(
       form[key] = value;
     }
   }
+  // Empty or unknown stored values would leave the publish_mode select blank.
+  if (form.publish_mode !== "draft" && form.publish_mode !== "freepublish") {
+    form.publish_mode = "draft";
+  }
   return form;
 }
 

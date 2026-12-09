@@ -377,7 +377,7 @@ export default function PlatformPreview({
                 ))}
               </select>
             </label>
-            {qrWanted && !qrUrl && !qrPreview.isLoading && (
+            {qrWanted && brandKit.isSuccess && !qrAssetId && (
               <span className="text-xs text-ink-500">
                 未配置二维码，预览不含二维码
               </span>
