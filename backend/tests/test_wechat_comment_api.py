@@ -3,6 +3,8 @@
 import asyncio
 import json
 import uuid
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 
 import pytest
 import respx
@@ -820,3 +822,80 @@ async def test_sync_retries_only_once(db_session, monkeypatch):
     with pytest.raises(IntegrityError):
         await sync_article_comments(db_session, article, account)
     assert calls["count"] == 2
+
+# --- 手动关联并发、账号状态与文章列表时间窗 --------------------------------
+
+
+async def test_manual_sync_enters_lock_before_linking(client, db_session, monkeypatch):
+    account = await _account(db_session)
+    order = []
+
+    @asynccontextmanager
+    async def recording_lock(session, tenant_id, account_id):
+        order.append("lock")
+        yield
+
+    real_link = wechat_articles.link_manual_article
+
+    async def recording_link(*args, **kwargs):
+        order.append("link")
+        return await real_link(*args, **kwargs)
+
+    async def fake_sync(session, article, account, **kwargs):
+        return {"fetched": 0, "denied": False, "unsupported": False}
+
+    monkeypatch.setattr(api_module, "account_sync_lock", recording_lock)
+    monkeypatch.setattr(api_module, "link_manual_article", recording_link)
+    monkeypatch.setattr(api_module, "sync_article_comments", fake_sync)
+    resp = await client.post(
+        "/api/wechat/articles/sync", json=_manual_payload(account)
+    )
+    assert resp.status_code == 200
+    assert order == ["lock", "link"]
+
+
+async def test_manual_sync_rejects_inactive_account(client, db_session, monkeypatch):
+    account = await _account(db_session)
+    account.status = "inactive"
+    await db_session.commit()
+    synced = []
+
+    async def fake_sync(*args, **kwargs):
+        synced.append(True)
+        return {"fetched": 0, "denied": False, "unsupported": False}
+
+    monkeypatch.setattr(api_module, "sync_article_comments", fake_sync)
+    resp = await client.post(
+        "/api/wechat/articles/sync", json=_manual_payload(account)
+    )
+    assert resp.status_code == 409
+    assert resp.json()["code"] == "account_inactive"
+    rows = (await db_session.execute(select(WechatArticle))).scalars().all()
+    assert rows == []
+    assert synced == []
+
+
+async def test_article_list_keeps_only_recent_30_days(client, db_session):
+    account = await _account(db_session)
+    now = datetime.now(UTC)
+
+    def make(title, published_at):
+        return WechatArticle(
+            tenant_id=account.tenant_id,
+            account_id=account.id,
+            title=title,
+            article_url=f"https://mp.weixin.qq.com/s/{title}",
+            msg_data_id="m",
+            published_at=published_at,
+        )
+
+    old = make("old", now - timedelta(days=40))
+    recent = make("recent", now - timedelta(days=5))
+    manual = make("manual", None)
+    db_session.add_all([old, recent, manual])
+    await db_session.commit()
+
+    resp = await client.get("/api/wechat/articles")
+    assert resp.status_code == 200
+    ids = {item["id"] for item in resp.json()["items"]}
+    assert ids == {str(recent.id), str(manual.id)}

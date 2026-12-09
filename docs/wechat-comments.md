@@ -84,6 +84,8 @@
 | `wechat_metrics_denied` | 409 | 数据接口权限不足，确认公众号后台接口权限 |
 | `wechat_metrics_failed` | 502 | 数据接口失败，稍后重试 |
 
+其余校验/配置类错误码（如 `validation_error`、`account_not_found`、`account_inactive`、`invalid_article_url`、`invalid_comment_id`、`comment_reply_empty`、`account_misconfigured`、`article_not_found`、`comment_not_found`）后端返回中文 message，前端 `wechatErrorText` 对未知码直接展示该 message。
+
 前端文案与 `web/src/wechatComments.ts` 保持一致；分析页刷新失败返回可读提示（HTTP 200，不出现裸 500）。
 
 ## 6. 降级

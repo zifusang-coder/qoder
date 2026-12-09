@@ -2,12 +2,12 @@
 
 import logging
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 import httpx
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -264,11 +264,18 @@ async def list_articles(
         .group_by(WechatComment.article_id)
         .subquery()
     )
+    cutoff = datetime.now(UTC) - timedelta(days=30)
     rows = (
         await session.execute(
             select(WechatArticle, func.coalesce(counts.c.total, 0))
             .outerjoin(counts, counts.c.article_id == WechatArticle.id)
-            .where(WechatArticle.tenant_id == user.tenant_id)
+            .where(
+                WechatArticle.tenant_id == user.tenant_id,
+                or_(
+                    WechatArticle.published_at.is_(None),
+                    WechatArticle.published_at >= cutoff,
+                ),
+            )
             .order_by(
                 WechatArticle.published_at.desc().nulls_last(),
                 WechatArticle.created_at.desc(),
@@ -314,16 +321,18 @@ async def _sync_manual(
     ).scalar_one_or_none()
     if account is None:
         raise AppError("account_not_found", "公众号账号不存在", 404)
-    article = await link_manual_article(
-        session,
-        account=account,
-        title=data.title,
-        article_url=data.article_url,
-        msg_data_id=data.msg_data_id,
-    )
+    if account.status != "active":
+        raise AppError("account_inactive", "公众号账号已停用", 409)
     summary = _empty_summary()
     try:
         async with account_sync_lock(session, account.tenant_id, account.id):
+            article = await link_manual_article(
+                session,
+                account=account,
+                title=data.title,
+                article_url=data.article_url,
+                msg_data_id=data.msg_data_id,
+            )
             result = await sync_article_comments(session, article, account)
     except WechatCommentError as exc:
         raise map_comment_error(exc) from None
