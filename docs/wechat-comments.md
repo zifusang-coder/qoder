@@ -7,7 +7,7 @@
 - **留言接口权限**：公众号需在后台具备留言接口权限。后台「接口权限」未开通时，调用会返回 `wechat_comment_unsupported`，需先在公众号后台确认留言相关接口已授权。
 - **IP 白名单**：服务器出口 IP 必须加入公众号后台 IP 白名单，否则调用返回 `wechat_ip_not_allowed`。换机、换出口或新增 worker 节点后要同步更新白名单。
 - **发布模式 `publish_mode`**：默认 `draft`，系统只创建草稿，由人工在公众号后台发布。仅当账号显式设为 `freepublish` 时，审核通过执行任务才会提交发布接口（轮询 5 次 × 2 秒，`publish_status=0` 视为成功）。**超时不等于失败**：先到公众号后台核实是否已发布，再决定是否重试，避免重复发布。账号编辑表单要求 `thumb_media_id` 非空，与后端校验一致。
-- **留言定位**：留言按 `msg_data_id + article_index` 定位，多图文只管理第 0 篇。拿不到定位信息时，文章仍会落库，但留言能力标记为 `unavailable`，写操作按钮禁用。
+- **留言定位**：留言按 `msg_data_id + article_index` 定位，多图文只管理第 0 篇。拿不到定位信息时，文章仍会落库，但留言能力标记为 `unavailable`：留言开关按钮禁用、回复/精选/删除入口隐藏并展示说明。
 - **手动关联**：需要文章 URL（仅 http/https）与标题，`msg_data_id` 可选；用于系统未自动记录定位信息的历史文章。
 
 ## 2. 数据模型
@@ -47,7 +47,8 @@
 
 ## 3. 同步策略
 
-- **定时同步**：worker 每日 22:40 执行 job `wechat-comments`，每个账号同步近 30 天文章（`published_at IS NULL OR published_at >= cutoff`），单篇最多 100 条（每页 50 条）。
+- **定时同步**：worker 每日 22:40 触发 job `wechat-comments`，时间按 worker 系统时区：UTC 部署即 UTC 22:40 / 北京时间次日 06:40（与 `docs/ops.md` 中 `metrics-refresh` 的 UTC 口径一致）。
+- **全量同步范围**（定时任务与空 body 手动同步）：每个账号只同步 `comment_capability != 'unavailable'` 且近 30 天（`published_at IS NULL OR published_at >= cutoff`）的文章，最多 50 篇（按发布时间倒序，空值排后）；单篇最多 100 条（每页 50 条）。
 - **截断保护**：单篇留言超过上限时只标记 `truncated`，不删除平台侧已消失的旧留言，避免误删。
 - **手动同步**：`POST /api/wechat/articles/sync` 支持四种模式：
 
@@ -68,7 +69,7 @@
 | 同步、手动关联、留言能力探测、分析页刷新 | admin+ |
 | 回复（≤600 字）、精选/取消精选、删除、留言开关 | editor+ |
 
-- **审计 action**：`wechat.article.record`、`wechat.article.sync`、`wechat.comment.reply`、`wechat.comment.elect`、`wechat.comment.unelect`、`wechat.comment.delete`、`wechat.comment.toggle`、`account.comment_test`、`analytics.refresh`；detail 仅记录文章/评论标识与布尔状态，不含读者个人信息。
+- **审计 action**：`wechat.article.record`、`wechat.article.sync`、`wechat.comment.reply`、`wechat.comment.elect`、`wechat.comment.unelect`、`wechat.comment.delete`、`wechat.comment.toggle`、`account.comment_test`、`analytics.refresh`；detail 记录文章/评论标识、模式/计数（`wechat.article.sync` 的 `mode` 与 `articles`/`comments`/`denied`/`unsupported`）与布尔/能力状态（如 `publish_id`、`capability`），不含读者个人信息。
 - **前端**：`/wechat-comments`（viewer+ 导航「留言」）。留言开关与删除均以接口返回结果为准；开关可逆，无二次确认；删除有二次确认；回复提交进行中，该留言卡片表单禁用，避免重复提交。
 
 ## 5. 错误码 → 处理指引
@@ -87,9 +88,9 @@
 
 ## 6. 降级
 
-- 拿不到 `msg_data_id` 时：文章照常落库，能力标 `unavailable`，回复/精选/删除/留言开关按钮禁用并展示说明；**绝不伪造成功**。
-- `unavailable` 只是能力标记，不代表永久失败：补齐定位信息（开启 `freepublish` 后重新发布，或用 URL 手动关联）后可再次同步重试。
-- 真实公众号验证若未完成，本文档与验收结论会明确标注「未验证」，并列出所需环境步骤：服务器出口 IP 加入公众号后台白名单、公众号开通留言接口权限、准备一篇可操作的已发布文章。
+- 拿不到 `msg_data_id` 时：文章照常落库，能力标 `unavailable`，留言开关按钮禁用、回复/精选/删除入口隐藏，并展示说明；**绝不伪造成功**。
+- `unavailable` 只是能力标记，不代表永久失败，但定时同步会跳过这类文章，不会自动重试。修复时优先用已发布文章 URL 与 `msg_data_id` 手动关联，再按 `article_id` 手动同步；重新发布仅限尚未群发的文章（已群发文章重新发布会产生重复文章，且违背 §1「超时不等于失败」的避免重复原则）。
+- **真实公众号验证尚未完成**：真实公众号留言读写与 `freepublish` 发布流程尚未验证。所需环境步骤：服务器出口 IP 加入公众号后台白名单、公众号开通留言接口权限、准备一篇可操作的已发布文章（或在测试账号发布一篇）。
 
 ## 7. 主题增强
 
@@ -110,7 +111,7 @@
 | 组件 | `showRelatedPosts` | `off` / `on`，文末往期推荐占位开关 |
 | 组件 | `relatedPostsTitle` | 往期推荐标题，缺省「往期推荐」 |
 
-- **兼容性**：默认 token 下纯正文逐字节不变，新样式只在非默认值时注入。
+- **兼容性**：默认 token 下纯正文逐字节不变（除 `li` 行高外，`li` 跟随主题 `lineHeight`，默认 1.85），新样式只在非默认值时注入。
 - **受控组件**：
   - 顶部关注引导：`点击上方蓝字关注「{text}」`，文案缺省「关注我们」。
   - 底部二维码：160×160，仅接受 http(s) 地址；无 URL 时省略。

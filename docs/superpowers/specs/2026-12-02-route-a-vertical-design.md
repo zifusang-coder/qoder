@@ -415,7 +415,7 @@
 - 后端全量 pytest 1850 passed / 5 skipped，ruff clean；前端 vitest 483 tests 全绿，`npm run build` 成功。
 - Alembic 迁移往返（临时库）：`upgrade head` → `downgrade b3a4c5d6e7f8` → `upgrade head` 成功，`wechat_articles` / `wechat_comments` 表存在。
 - PostgreSQL advisory lock 双并发冒烟：两任务严格串行（serialized True）；SQLite 走进程内锁。
-- 浏览器（本地新栈）：登录；留言页空态；`comment-test` 在无文章时的提示；手动关联无 `msg_data_id` 时文章落库且能力为 `unavailable`、开启/关闭留言按钮禁用并有说明；账号 `publish_mode` 由 `freepublish` 改回 `draft` 的 PATCH 往返成功且保留其它 meta 键；分析页刷新遇到 `40164` 返回映射文案（HTTP 200，无裸 500）。
+- 浏览器（本地新栈）：登录；留言页空态；`comment-test` 在无文章时的提示；手动关联无 `msg_data_id` 时文章落库且能力为 `unavailable`、留言开关按钮禁用、回复/精选/删除入口隐藏并有说明；账号 `publish_mode` 由 `freepublish` 改回 `draft` 的 PATCH 往返成功且保留其它 meta 键；分析页刷新遇到 `40164` 返回映射文案（HTTP 200，无裸 500）。
 - 富主题预览：渲染顶部关注引导（「点击上方蓝字关注「关注我们，获取更多行业洞察」」）与「往期推荐」占位；未配置二维码时提示「未配置二维码，预览不含二维码」；通过品牌套件 API 绑定 `qr_asset_id` 后预览渲染 160×160 二维码图、提示消失；「另存为主题」POST 201 成功并出现在下拉列表。
 
 **未验证（需真实公众号环境）：**
