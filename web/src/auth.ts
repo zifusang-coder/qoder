@@ -55,6 +55,7 @@ export type NavIconKey =
   | "publish"
   | "distributions"
   | "analytics"
+  | "comments"
   | "settings"
   | "team"
   | "audit"
@@ -83,6 +84,7 @@ export const NAV_ITEMS: NavItem[] = [
   { to: "/publish", label: "发布", minRole: "viewer", group: "content", icon: "publish" },
   { to: "/distributions", label: "分发", minRole: "viewer", group: "content", icon: "distributions" },
   { to: "/analytics", label: "数据", minRole: "viewer", group: "content", icon: "analytics" },
+  { to: "/wechat-comments", label: "留言", minRole: "viewer", group: "content", icon: "comments" },
   { to: "/settings", label: "设置", minRole: "admin", group: "manage", icon: "settings" },
   { to: "/team", label: "团队", minRole: "admin", group: "manage", icon: "team" },
   { to: "/audit", label: "审计", minRole: "admin", group: "manage", icon: "audit" },

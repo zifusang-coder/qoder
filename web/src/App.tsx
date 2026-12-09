@@ -26,6 +26,7 @@ import TeamRoles from "./pages/TeamRoles";
 import TeamRunDetailPage from "./pages/TeamRunDetail";
 import Tenants from "./pages/Tenants";
 import Topics from "./pages/Topics";
+import WechatComments from "./pages/WechatComments";
 import Workflows from "./pages/Workflows";
 
 const WorkflowEditor = lazy(() => import("./pages/WorkflowEditor"));
@@ -112,6 +113,7 @@ export default function App() {
           <Route path="/publish" element={<Publish />} />
           <Route path="/distributions" element={<Distributions />} />
           <Route path="/analytics" element={<Analytics />} />
+          <Route path="/wechat-comments" element={<WechatComments />} />
           <Route
             path="/settings"
             element={

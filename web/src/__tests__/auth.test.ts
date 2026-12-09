@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  NAV_ITEMS,
   atLeast,
   canWrite,
   defaultPath,
@@ -39,6 +40,7 @@ describe("navigation filtering", () => {
       "/publish",
       "/distributions",
       "/analytics",
+      "/wechat-comments",
     ]);
   });
 
@@ -67,6 +69,36 @@ describe("navigation filtering", () => {
       is_platform_admin: true,
     });
     expect(viewerPlatform.map((item) => item.to)).toContain("/tenants");
+  });
+
+  it("shows wechat comments to viewers", () => {
+    const labels = visibleNavItems({ role: "viewer", is_platform_admin: false })
+      .map((item) => item.label);
+    expect(labels).toContain("留言");
+  });
+
+  it("shows wechat comments to editors and admins", () => {
+    for (const role of ["editor", "admin", "owner"] as const) {
+      const items = visibleNavItems({ role, is_platform_admin: false });
+      expect(items.map((item) => item.to)).toContain("/wechat-comments");
+    }
+  });
+
+  it("registers the wechat comments nav item in the content group", () => {
+    const item = NAV_ITEMS.find((entry) => entry.to === "/wechat-comments");
+    expect(item).toMatchObject({
+      label: "留言",
+      minRole: "viewer",
+      group: "content",
+      icon: "comments",
+    });
+    const analyticsIndex = NAV_ITEMS.findIndex(
+      (entry) => entry.to === "/analytics",
+    );
+    const commentsIndex = NAV_ITEMS.findIndex(
+      (entry) => entry.to === "/wechat-comments",
+    );
+    expect(commentsIndex).toBe(analyticsIndex + 1);
   });
 });
 

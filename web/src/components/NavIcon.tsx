@@ -62,6 +62,12 @@ const ICONS: Record<NavIconKey, ReactNode> = {
     </>
   ),
   analytics: <path d="M5 20V10M12 20V4M19 20v-7" />,
+  comments: (
+    <>
+      <path d="M4 5h16v11H8l-4 4V5z" />
+      <path d="M8 9h8M8 12h5" />
+    </>
+  ),
   settings: (
     <>
       <path d="M4 7h10M18 7h2M4 17h4M12 17h8" />
