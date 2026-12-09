@@ -40,6 +40,7 @@ from app.worker import (
     refresh_trends_job,
     run_agent_job,
     run_workflow_job,
+    sync_wechat_comments_job,
 )
 
 OTHER_TENANT = "00000000-0000-0000-0000-000000000002"
@@ -891,7 +892,7 @@ def test_worker_settings_wire_cron():
         run_agent_job,
         run_workflow_job,
     ]
-    assert len(WorkerSettings.cron_jobs) == 8
+    assert len(WorkerSettings.cron_jobs) == 9
     (
         publish_cron,
         schedule_cron,
@@ -900,6 +901,7 @@ def test_worker_settings_wire_cron():
         archive_cron,
         trends_cron,
         metrics_cron,
+        comments_cron,
         backup_cron,
     ) = WorkerSettings.cron_jobs
     assert publish_cron.job_id == "publish-due-jobs"
@@ -937,6 +939,12 @@ def test_worker_settings_wire_cron():
     assert metrics_cron.coroutine is refresh_metrics_job
     assert metrics_cron.hour == 22
     assert metrics_cron.minute == 10
+    # 每天 22:40 同步近 30 天公众号文章留言，单飞避免重叠执行
+    assert comments_cron.job_id == "wechat-comments"
+    assert comments_cron.coroutine is sync_wechat_comments_job
+    assert comments_cron.hour == 22
+    assert comments_cron.minute == 40
+    assert comments_cron.unique is True
     # 每天 05:10 校验最近一次备份是否在 26 小时内
     assert backup_cron.job_id == "backup-freshness"
     assert backup_cron.coroutine is backup_freshness_check
@@ -1254,6 +1262,111 @@ async def test_refresh_metrics_job_isolates_failures(worker_factory, monkeypatch
             )
         await session.commit()
     result = await worker.refresh_metrics_job(
+        None, session_factory=worker_factory
+    )
+    assert attempts == ["坏号", "好号"]
+    assert result is not None and len(result) == 1
+
+
+# --- 公众号留言同步 cron ----------------------------------------------------
+
+
+async def test_wechat_comments_cron_registered_single_flight():
+    jobs = {job.job_id: job for job in WorkerSettings.cron_jobs}
+    job = jobs["wechat-comments"]
+    assert job.coroutine is sync_wechat_comments_job
+    assert job.hour == 22
+    assert job.minute == 40
+    assert job.unique is True
+
+
+async def test_sync_wechat_comments_job_iterates_active_accounts_under_lock(
+    worker_factory, monkeypatch
+):
+    from contextlib import asynccontextmanager
+
+    from app import worker
+
+    called = []
+    locked = []
+
+    async def fake_sync(session, account, *, now, days=30):
+        called.append(account.name)
+        return {"articles": 1, "comments": 2, "denied": False, "unsupported": 0}
+
+    @asynccontextmanager
+    async def fake_lock(session, account_id):
+        locked.append(account_id)
+        yield
+
+    monkeypatch.setattr(worker, "sync_recent_articles", fake_sync)
+    monkeypatch.setattr(worker, "account_sync_lock", fake_lock)
+    suspended = str(uuid.uuid4())
+    async with worker_factory() as session:
+        session.add(
+            Tenant(id=suspended, name="停用", slug="s-wx", status="suspended")
+        )
+        for tenant, platform, status, name in [
+            (DEFAULT_TENANT_ID, "wechat", "active", "好号"),
+            (DEFAULT_TENANT_ID, "zhihu", "active", "知乎号"),
+            (DEFAULT_TENANT_ID, "wechat", "revoked", "停用号"),
+            (suspended, "wechat", "active", "挂起租户号"),
+        ]:
+            session.add(
+                PlatformAccount(
+                    tenant_id=tenant,
+                    platform=platform,
+                    name=name,
+                    credential_enc="",
+                    status=status,
+                    meta={},
+                )
+            )
+        await session.commit()
+        active_account = (
+            await session.execute(
+                select(PlatformAccount).where(PlatformAccount.name == "好号")
+            )
+        ).scalar_one()
+        active_id = active_account.id
+
+    result = await worker.sync_wechat_comments_job(
+        None, session_factory=worker_factory
+    )
+    assert called == ["好号"]
+    assert locked == [active_id]
+    assert result is not None and list(result) == [str(active_id)]
+
+
+async def test_sync_wechat_comments_job_isolates_failures(
+    worker_factory, monkeypatch
+):
+    from app import worker
+
+    attempts = []
+
+    async def fake_sync(session, account, *, now, days=30):
+        attempts.append(account.name)
+        if account.name == "坏号":
+            raise RuntimeError("boom")
+        return {"articles": 1, "comments": 0, "denied": False, "unsupported": 0}
+
+    monkeypatch.setattr(worker, "sync_recent_articles", fake_sync)
+    async with worker_factory() as session:
+        for name in ("坏号", "好号"):
+            session.add(
+                PlatformAccount(
+                    tenant_id=DEFAULT_TENANT_ID,
+                    platform="wechat",
+                    name=name,
+                    credential_enc="",
+                    status="active",
+                    meta={},
+                )
+            )
+        await session.commit()
+
+    result = await worker.sync_wechat_comments_job(
         None, session_factory=worker_factory
     )
     assert attempts == ["坏号", "好号"]

@@ -38,6 +38,21 @@ ACTION_URLS = {
     "close": CLOSE_URL,
 }
 
+MAX_USER_COMMENT_ID = 2**63 - 1
+
+
+def parse_user_comment_id(value: int | str | None) -> int:
+    """把留言标识收敛为合法正整数；非法值统一 422，绝不抛 ValueError 变成 500。"""
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise AppError("invalid_comment_id", "留言标识不合法", 422)
+    text = str(value).strip()
+    if not text.isdigit():
+        raise AppError("invalid_comment_id", "留言标识不合法", 422)
+    number = int(text)
+    if number <= 0 or number > MAX_USER_COMMENT_ID:
+        raise AppError("invalid_comment_id", "留言标识不合法", 422)
+    return number
+
 
 class WechatCommentError(RuntimeError):
     """错误消息只含 errcode/errmsg 摘要，绝不回显 token、URL 或 openid。"""
@@ -138,7 +153,7 @@ async def comment_action(
         raise ValueError(f"unknown comment action: {action}")
     payload: dict = {"msg_data_id": msg_data_id, "index": index}
     if user_comment_id is not None:
-        payload["user_comment_id"] = int(user_comment_id)
+        payload["user_comment_id"] = parse_user_comment_id(user_comment_id)
     if action == "reply":
         text = (content or "").strip()
         if not text:

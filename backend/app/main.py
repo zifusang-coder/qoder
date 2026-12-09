@@ -31,6 +31,7 @@ from app.api import (
     skills,
     tenants,
     topics,
+    wechat_comments,
     wechat_themes,
     workflow_runs,
     workflows,
@@ -114,6 +115,7 @@ app.include_router(review.public_router, prefix="/api")
 app.include_router(topics.trends_router, prefix="/api")
 app.include_router(topics.router, prefix="/api")
 app.include_router(wechat_themes.router, prefix="/api")
+app.include_router(wechat_comments.router, prefix="/api")
 app.include_router(public_api.router, prefix="/api")
 app.include_router(publish.router, prefix="/api")
 app.include_router(distributions.router, prefix="/api")

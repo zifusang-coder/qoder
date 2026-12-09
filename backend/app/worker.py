@@ -63,6 +63,7 @@ from app.services.publish import (
     execute_job,
 )
 from app.services.trends import sync_trends
+from app.services.wechat_articles import account_sync_lock, sync_recent_articles
 from app.services.wechat_metrics import refresh_account_metrics
 from app.skills.registry import SkillRegistry, get_registry
 from app.storage import StorageBackend, get_storage
@@ -1327,6 +1328,47 @@ async def refresh_metrics_job(
     return summary
 
 
+async def sync_wechat_comments_job(
+    _ctx: dict | None = None,
+    *,
+    session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]] = SessionLocal,
+    now: datetime | None = None,
+) -> dict[str, dict] | None:
+    """每日同步近 30 天公众号文章留言；单账号失败只记录，不影响其他账号。"""
+    moment = now or datetime.now(UTC)
+    summary: dict[str, dict] = {}
+    async with session_factory() as session:
+        accounts = (
+            (
+                await session.execute(
+                    select(PlatformAccount).where(
+                        PlatformAccount.platform == "wechat",
+                        PlatformAccount.status == "active",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    for account in accounts:
+        async with session_factory() as session:
+            tenant = await session.get(Tenant, account.tenant_id)
+            if tenant is None or tenant.status != "active":
+                continue
+            try:
+                # 与手动同步按账号互斥，避免同一批留言并发写入触发唯一约束冲突
+                async with account_sync_lock(session, account.id):
+                    result = await sync_recent_articles(session, account, now=moment)
+            except Exception:
+                logger.exception("公众号留言同步失败 account=%s", account.id)
+                await session.rollback()
+                continue
+            summary[str(account.id)] = result
+    if summary:
+        logger.info("公众号留言同步完成：%s 个账号", len(summary))
+    return summary or None
+
+
 async def backup_freshness_check(
     _ctx: dict | None = None,
     *,
@@ -1377,6 +1419,13 @@ class WorkerSettings:
         cron(archive_audit_logs, hour=3, minute=15, job_id="audit-archive"),
         cron(refresh_trends_job, minute={0, 20, 40}, job_id="trend-refresh"),
         cron(refresh_metrics_job, hour=22, minute=10, job_id="metrics-refresh"),
+        cron(
+            sync_wechat_comments_job,
+            hour=22,
+            minute=40,
+            job_id="wechat-comments",
+            unique=True,
+        ),
         cron(backup_freshness_check, hour=5, minute=10, job_id="backup-freshness"),
     ]
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)

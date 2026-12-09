@@ -6,13 +6,19 @@
 错误消息只含 errcode/errmsg 摘要，绝不记录 URL、token 或 openid。
 """
 
+import asyncio
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from urllib.parse import urlparse
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.errors import AppError
 from app.models.publish import PlatformAccount
 from app.models.wechat import WechatArticle, WechatComment
 from app.publish.credentials import load_credential
@@ -29,6 +35,62 @@ logger = logging.getLogger(__name__)
 MAX_URL = 1000
 MAX_TITLE = 300
 MAX_ARTICLES_PER_ACCOUNT = 50
+
+# SQLite（测试环境）没有 advisory lock，用进程内锁兜底同账号串行；
+# PostgreSQL 走会话级 advisory lock，跨进程/多 worker 也互斥。
+_PROCESS_LOCKS: dict[str, asyncio.Lock] = {}
+_LOCK_NAMESPACE = "wechat-comment-sync"
+
+
+def _process_lock(account_id) -> asyncio.Lock:
+    key = str(account_id)
+    lock = _PROCESS_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _PROCESS_LOCKS[key] = lock
+    return lock
+
+
+@asynccontextmanager
+async def account_sync_lock(session: AsyncSession, account_id) -> AsyncIterator[None]:
+    """按公众号账号串行化留言同步，避免手动同步与 cron 并发写同一批留言。
+
+    PostgreSQL 使用 ``pg_advisory_lock``（独立连接持有，跨越服务内部的多次
+    commit）；SQLite 与其它方言退化为进程内 ``asyncio.Lock``，仅能保证同进程
+    互斥，测试环境足够。
+    """
+    bind = session.get_bind()
+    dialect = getattr(getattr(bind, "dialect", None), "name", "")
+    if dialect == "postgresql":
+        key = f"{_LOCK_NAMESPACE}:{account_id}"
+        async with bind.connect() as conn:
+            await conn.execute(
+                text("SELECT pg_advisory_lock(hashtextextended(:key, 0))"),
+                {"key": key},
+            )
+            try:
+                yield
+            finally:
+                await conn.execute(
+                    text("SELECT pg_advisory_unlock(hashtextextended(:key, 0))"),
+                    {"key": key},
+                )
+        return
+    async with _process_lock(account_id):
+        yield
+
+
+def _validate_article_url(article_url: str) -> str:
+    """只接受 http(s) 文章链接，拒绝 javascript:/data: 等可执行 scheme。"""
+    text_url = (article_url or "").strip()
+    parsed = urlparse(text_url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        raise AppError(
+            "invalid_article_url",
+            "文章链接必须以 http:// 或 https:// 开头",
+            422,
+        )
+    return text_url
 
 
 def extract_publish_info(raw: dict) -> dict:
@@ -115,7 +177,7 @@ def _mark_account_comment(account: PlatformAccount, state: str) -> None:
     account.meta = meta
 
 
-async def sync_article_comments(
+async def _sync_article_comments(
     session: AsyncSession,
     article: WechatArticle,
     account: PlatformAccount,
@@ -195,6 +257,36 @@ async def sync_article_comments(
     return result
 
 
+async def sync_article_comments(
+    session: AsyncSession,
+    article: WechatArticle,
+    account: PlatformAccount,
+    *,
+    now: datetime | None = None,
+) -> dict:
+    """同步单篇文章留言；唯一约束并发冲突时回滚并重试一次。"""
+    article_id = article.id
+    account_id = account.id
+    try:
+        return await _sync_article_comments(session, article, account, now=now)
+    except IntegrityError:
+        # 另一写入方抢先插入了同一 (article_id, platform_comment_id)：
+        # 回滚后重新读取对象再同步一次，避免整个账号同步被中断。
+        logger.warning("留言同步唯一约束冲突，重试一次 article=%s", article_id)
+        await session.rollback()
+        fresh_article = await session.get(
+            WechatArticle, article_id, populate_existing=True
+        )
+        fresh_account = await session.get(
+            PlatformAccount, account_id, populate_existing=True
+        )
+        if fresh_article is None or fresh_account is None:
+            raise
+        return await _sync_article_comments(
+            session, fresh_article, fresh_account, now=now
+        )
+
+
 async def sync_recent_articles(
     session: AsyncSession,
     account: PlatformAccount,
@@ -244,7 +336,7 @@ async def link_manual_article(
     msg_data_id: str | None,
 ) -> WechatArticle:
     """人工补充已发布文章的定位信息（按 account + article_url 幂等 upsert）。"""
-    url = _truncate(article_url or "", MAX_URL)
+    url = _truncate(_validate_article_url(article_url), MAX_URL)
     row = (
         await session.execute(
             select(WechatArticle).where(
