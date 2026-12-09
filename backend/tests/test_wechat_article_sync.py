@@ -1,5 +1,5 @@
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import respx
 from httpx import Response
@@ -316,6 +316,40 @@ async def test_sync_recent_articles_skips_unavailable(db_session):
     assert respx.post(LIST_URL).call_count == 1
     await db_session.refresh(fresh)
     assert fresh.comment_capability == "available"
+
+
+@respx.mock
+async def test_sync_recent_articles_includes_manual_articles(db_session):
+    """手动关联文章 published_at 为空，仍应被每日同步选中。"""
+    _mock_token()
+    account = await _account(db_session)
+    now = datetime.now(UTC)
+    manual = await _article(
+        db_session,
+        account,
+        title="手工关联",
+        msg_data_id="m-manual",
+        published_at=None,
+        comment_capability="unknown",
+    )
+    old = await _article(
+        db_session,
+        account,
+        title="过期文章",
+        msg_data_id="m-old",
+        published_at=now - timedelta(days=40),
+        comment_capability="unknown",
+    )
+    respx.post(LIST_URL).mock(
+        return_value=Response(200, json={"total": 0, "comment": []})
+    )
+    summary = await sync_recent_articles(db_session, account, now=now, days=30)
+    assert summary == {"articles": 1, "comments": 0, "denied": False, "unsupported": 0}
+    assert respx.post(LIST_URL).call_count == 1
+    await db_session.refresh(manual)
+    await db_session.refresh(old)
+    assert manual.comment_capability == "available"
+    assert old.comment_capability == "unknown"
 
 
 async def test_link_manual_article_upserts_by_url(db_session):

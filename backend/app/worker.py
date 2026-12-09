@@ -1352,12 +1352,17 @@ async def sync_wechat_comments_job(
         )
     for account in accounts:
         async with session_factory() as session:
+            # 首个会话已关闭，account 处于 detached 状态；在同步会话内 merge
+            # 回持久化实例，否则 denied 时写入的 meta 不会落库。
+            account = await session.merge(account)
             tenant = await session.get(Tenant, account.tenant_id)
             if tenant is None or tenant.status != "active":
                 continue
             try:
                 # 与手动同步按账号互斥，避免同一批留言并发写入触发唯一约束冲突
-                async with account_sync_lock(session, account.id):
+                async with account_sync_lock(
+                    session, account.tenant_id, account.id
+                ):
                     result = await sync_recent_articles(session, account, now=moment)
             except Exception:
                 logger.exception("公众号留言同步失败 account=%s", account.id)

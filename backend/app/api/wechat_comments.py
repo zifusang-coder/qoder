@@ -240,7 +240,9 @@ async def _resync(
 ) -> None:
     """操作成功后重新拉取该文章留言；失败只回滚，不影响已成功的平台操作。"""
     try:
-        async with account_sync_lock(session, article.account_id):
+        async with account_sync_lock(
+            session, article.tenant_id, article.account_id
+        ):
             await sync_article_comments(session, article, account)
     except WechatCommentError:
         await session.rollback()
@@ -320,8 +322,13 @@ async def _sync_manual(
         msg_data_id=data.msg_data_id,
     )
     summary = _empty_summary()
-    async with account_sync_lock(session, account.id):
-        result = await sync_article_comments(session, article, account)
+    try:
+        async with account_sync_lock(session, account.tenant_id, account.id):
+            result = await sync_article_comments(session, article, account)
+    except WechatCommentError as exc:
+        raise map_comment_error(exc) from None
+    except PublishConfigError as exc:
+        raise AppError("account_misconfigured", str(exc), 409) from None
     summary["articles"] = 1
     summary["comments"] = result["fetched"]
     summary["denied"] = result["denied"]
@@ -343,8 +350,13 @@ async def _sync_single_article(
     article = await _owned_article(session, article_id, user.tenant_id)
     account = await _account_for(session, article, user.tenant_id)
     summary = _empty_summary()
-    async with account_sync_lock(session, account.id):
-        result = await sync_article_comments(session, article, account)
+    try:
+        async with account_sync_lock(session, account.tenant_id, account.id):
+            result = await sync_article_comments(session, article, account)
+    except WechatCommentError as exc:
+        raise map_comment_error(exc) from None
+    except PublishConfigError as exc:
+        raise AppError("account_misconfigured", str(exc), 409) from None
     summary["articles"] = 1
     summary["comments"] = result["fetched"]
     summary["denied"] = result["denied"]
@@ -394,8 +406,13 @@ async def _sync_all_accounts(
     ).scalars().all()
     summary = _empty_summary()
     for account in accounts:
-        async with account_sync_lock(session, account.id):
-            result = await sync_recent_articles(session, account)
+        try:
+            async with account_sync_lock(session, account.tenant_id, account.id):
+                result = await sync_recent_articles(session, account)
+        except WechatCommentError as exc:
+            raise map_comment_error(exc) from None
+        except PublishConfigError as exc:
+            raise AppError("account_misconfigured", str(exc), 409) from None
         _merge_summary(summary, result)
     await _record_sync(
         session,
@@ -582,7 +599,10 @@ async def comment_switch(
         await session.execute(
             select(func.count())
             .select_from(WechatComment)
-            .where(WechatComment.article_id == article.id)
+            .where(
+                WechatComment.article_id == article.id,
+                WechatComment.tenant_id == user.tenant_id,
+            )
         )
     ).scalar_one()
     return _article_out(article, int(total))

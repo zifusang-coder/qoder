@@ -7,6 +7,7 @@
 """
 
 import asyncio
+import hashlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -14,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from urllib.parse import urlparse
 
 import httpx
-from sqlalchemy import select, text
+from sqlalchemy import or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,12 +39,22 @@ MAX_ARTICLES_PER_ACCOUNT = 50
 
 # SQLite（测试环境）没有 advisory lock，用进程内锁兜底同账号串行；
 # PostgreSQL 走会话级 advisory lock，跨进程/多 worker 也互斥。
-_PROCESS_LOCKS: dict[str, asyncio.Lock] = {}
-_LOCK_NAMESPACE = "wechat-comment-sync"
+_PROCESS_LOCKS: dict[int, asyncio.Lock] = {}
 
 
-def _process_lock(account_id) -> asyncio.Lock:
-    key = str(account_id)
+def advisory_key(tenant_id, account_id) -> int:
+    """tenant_id + account_id 的稳定 64 位有符号整数键（负值也合法）。
+
+    使用 blake2b 而不是内置 ``hash``：后者带进程随机盐，无法跨进程对齐；
+    PostgreSQL 的 ``pg_advisory_lock(bigint)`` 与进程内字典都用这个键。
+    """
+    digest = hashlib.blake2b(
+        f"{tenant_id}:{account_id}".encode(), digest_size=8
+    ).digest()
+    return int.from_bytes(digest, "big", signed=True)
+
+
+def _process_lock(key: int) -> asyncio.Lock:
     lock = _PROCESS_LOCKS.get(key)
     if lock is None:
         lock = asyncio.Lock()
@@ -52,31 +63,35 @@ def _process_lock(account_id) -> asyncio.Lock:
 
 
 @asynccontextmanager
-async def account_sync_lock(session: AsyncSession, account_id) -> AsyncIterator[None]:
-    """按公众号账号串行化留言同步，避免手动同步与 cron 并发写同一批留言。
+async def account_sync_lock(
+    session: AsyncSession, tenant_id, account_id
+) -> AsyncIterator[None]:
+    """按（租户, 公众号账号）串行化留言同步，避免手动同步与 cron 并发写同一批留言。
 
-    PostgreSQL 使用 ``pg_advisory_lock``（独立连接持有，跨越服务内部的多次
-    commit）；SQLite 与其它方言退化为进程内 ``asyncio.Lock``，仅能保证同进程
-    互斥，测试环境足够。
+    PostgreSQL 使用会话级 ``pg_advisory_lock``，锁挂在一条**独立**的异步连接上：
+    ``session.commit()`` 会把 session 的连接归还连接池（之后该连接关闭），因此
+    不能借用 ``session.connection()`` 持有跨多次 commit 的会话级锁。这里从
+    session 绑定的 AsyncEngine 另取一条 AsyncConnection，在 finally 中解锁，
+    异常路径同样释放。SQLite 等其它方言退化为模块级 ``asyncio.Lock``，仅保证
+    同进程互斥，测试环境足够。
     """
-    bind = session.get_bind()
-    dialect = getattr(getattr(bind, "dialect", None), "name", "")
+    key = advisory_key(tenant_id, account_id)
+    dialect = session.get_bind().dialect.name
     if dialect == "postgresql":
-        key = f"{_LOCK_NAMESPACE}:{account_id}"
-        async with bind.connect() as conn:
+        async with session.bind.connect() as conn:
             await conn.execute(
-                text("SELECT pg_advisory_lock(hashtextextended(:key, 0))"),
+                text("SELECT pg_advisory_lock(CAST(:key AS bigint))"),
                 {"key": key},
             )
             try:
                 yield
             finally:
                 await conn.execute(
-                    text("SELECT pg_advisory_unlock(hashtextextended(:key, 0))"),
+                    text("SELECT pg_advisory_unlock(CAST(:key AS bigint))"),
                     {"key": key},
                 )
         return
-    async with _process_lock(account_id):
+    async with _process_lock(key):
         yield
 
 
@@ -193,20 +208,23 @@ async def _sync_article_comments(
         result["unsupported"] = True
         return result
     creds = load_credential(account, ("app_id", "app_secret"), label="公众号")
-    try:
-        async with httpx.AsyncClient() as client:
-            token = await comment_token(client, creds)
+    async with httpx.AsyncClient() as client:
+        # token 失败属于账号级错误（含 48001/40164/45009），直接上抛交给调用方
+        # 映射；只有拉列表阶段的权限拒绝才降级为 denied，避免把 token 故障
+        # 误记成每篇文章都「无留言能力」。
+        token = await comment_token(client, creds)
+        try:
             data = await fetch_comments(
                 client, token, article.msg_data_id, index=article.article_index
             )
-    except WechatCommentError as exc:
-        if exc.errcode in METRIC_DENIED_CODES:
-            article.comment_capability = "unavailable"
-            _mark_account_comment(account, "unavailable")
-            await session.commit()
-            result["denied"] = True
-            return result
-        raise
+        except WechatCommentError as exc:
+            if exc.errcode in METRIC_DENIED_CODES:
+                article.comment_capability = "unavailable"
+                _mark_account_comment(account, "unavailable")
+                await session.commit()
+                result["denied"] = True
+                return result
+            raise
 
     keep: set[str] = set()
     for item in data["items"]:
@@ -294,7 +312,11 @@ async def sync_recent_articles(
     now: datetime | None = None,
     days: int = 30,
 ) -> dict:
-    """同步最近 days 天内仍有留言能力的文章；权限拒绝即停止后续调用。"""
+    """同步最近 days 天内仍有留言能力的文章；权限拒绝即停止后续调用。
+
+    手动关联的文章没有 ``published_at``，同样纳入每日同步，否则永远只能
+    靠用户手动触发。
+    """
     moment = now or datetime.now(UTC)
     cutoff = moment - timedelta(days=days)
     articles = (
@@ -305,9 +327,15 @@ async def sync_recent_articles(
                     WechatArticle.tenant_id == account.tenant_id,
                     WechatArticle.account_id == account.id,
                     WechatArticle.comment_capability != "unavailable",
-                    WechatArticle.published_at >= cutoff,
+                    or_(
+                        WechatArticle.published_at.is_(None),
+                        WechatArticle.published_at >= cutoff,
+                    ),
                 )
-                .order_by(WechatArticle.published_at.desc(), WechatArticle.id.desc())
+                .order_by(
+                    WechatArticle.published_at.desc().nulls_last(),
+                    WechatArticle.id.desc(),
+                )
                 .limit(MAX_ARTICLES_PER_ACCOUNT)
             )
         )

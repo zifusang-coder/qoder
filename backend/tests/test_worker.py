@@ -5,6 +5,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
+import respx
+from httpx import Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -17,10 +19,14 @@ from app.models.media import MediaJob
 from app.models.project import Content, ContentVersion, Project
 from app.models.publish import PlatformAccount, PublishEvent, PublishJob
 from app.models.tenant import Tenant
+from app.models.wechat import WechatArticle
 from app.publish.base import PublishError, PublishResult
 from app.publish.state import InvalidTransition
+from app.security import encrypt_secret
 from app.services.media import run_media_job
 from app.services.publish import MAX_PUBLISH_ATTEMPTS, execute_job
+from app.services.wechat_comments import LIST_URL
+from app.services.wechat_metrics import TOKEN_URL
 from app.skills.registry import get_registry
 from app.storage import LocalStorage, get_storage
 from app.worker import (
@@ -1295,8 +1301,8 @@ async def test_sync_wechat_comments_job_iterates_active_accounts_under_lock(
         return {"articles": 1, "comments": 2, "denied": False, "unsupported": 0}
 
     @asynccontextmanager
-    async def fake_lock(session, account_id):
-        locked.append(account_id)
+    async def fake_lock(session, tenant_id, account_id):
+        locked.append((tenant_id, account_id))
         yield
 
     monkeypatch.setattr(worker, "sync_recent_articles", fake_sync)
@@ -1334,7 +1340,7 @@ async def test_sync_wechat_comments_job_iterates_active_accounts_under_lock(
         None, session_factory=worker_factory
     )
     assert called == ["好号"]
-    assert locked == [active_id]
+    assert locked == [(DEFAULT_TENANT_ID, active_id)]
     assert result is not None and list(result) == [str(active_id)]
 
 
@@ -1371,3 +1377,51 @@ async def test_sync_wechat_comments_job_isolates_failures(
     )
     assert attempts == ["坏号", "好号"]
     assert result is not None and len(result) == 1
+
+
+@respx.mock
+async def test_sync_wechat_comments_job_persists_denied_capability(worker_factory):
+    """第二个会话内收到 48001 时，detached account 也必须把标记写库。"""
+    from app import worker
+
+    async with worker_factory() as session:
+        account = PlatformAccount(
+            tenant_id=DEFAULT_TENANT_ID,
+            platform="wechat",
+            name="留言号",
+            credential_enc=encrypt_secret(
+                json.dumps({"app_id": "a", "app_secret": "s"})
+            ),
+            status="active",
+            meta={},
+        )
+        session.add(account)
+        await session.commit()
+        session.add(
+            WechatArticle(
+                tenant_id=DEFAULT_TENANT_ID,
+                account_id=account.id,
+                title="文章",
+                msg_data_id="msg-1",
+                comment_capability="unknown",
+                published_at=datetime.now(UTC),
+            )
+        )
+        await session.commit()
+        account_id = account.id
+
+    respx.post(TOKEN_URL).mock(
+        return_value=Response(200, json={"access_token": "T0"})
+    )
+    respx.post(LIST_URL).mock(
+        return_value=Response(200, json={"errcode": 48001, "errmsg": "no"})
+    )
+    result = await worker.sync_wechat_comments_job(
+        None, session_factory=worker_factory
+    )
+    assert result is not None and list(result) == [str(account_id)]
+
+    async with worker_factory() as session:
+        fresh = await session.get(PlatformAccount, account_id)
+        assert fresh is not None
+        assert fresh.meta["comment_capability"] == "unavailable"
