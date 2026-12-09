@@ -1274,6 +1274,143 @@ async def test_refresh_metrics_job_isolates_failures(worker_factory, monkeypatch
     assert result is not None and len(result) == 1
 
 
+async def test_refresh_metrics_job_persists_failure_and_reports(
+    worker_factory, monkeypatch
+):
+    from app import worker
+    from app.services.wechat_metrics import WechatMetricsError
+
+    async def fake_refresh(session, account, *, now, days=7):
+        raise WechatMetricsError("ip not allowed", 40164)
+
+    calls: list[dict] = []
+
+    async def fake_report_failure(**kwargs):
+        calls.append(kwargs)
+
+    monkeypatch.setattr(worker, "refresh_account_metrics", fake_refresh)
+    monkeypatch.setattr(worker, "report_failure", fake_report_failure)
+    async with worker_factory() as session:
+        account = PlatformAccount(
+            tenant_id=DEFAULT_TENANT_ID,
+            platform="wechat",
+            name="失败号",
+            credential_enc="",
+            status="active",
+            meta={"note": "keep"},
+        )
+        session.add(account)
+        await session.commit()
+        account_id = account.id
+
+    moment = datetime(2026, 12, 8, 22, 10, tzinfo=UTC)
+    result = await worker.refresh_metrics_job(
+        None, session_factory=worker_factory, now=moment
+    )
+
+    assert result == {
+        str(account_id): {"ok": False, "error_code": "wechat_ip_not_allowed"}
+    }
+    assert calls == [
+        {
+            "kind": "wechat_metrics",
+            "resource_id": str(account_id),
+            "tenant_id": DEFAULT_TENANT_ID,
+            "error_code": "wechat_ip_not_allowed",
+        }
+    ]
+    async with worker_factory() as session:
+        row = await session.get(PlatformAccount, account_id)
+        assert row.meta["metrics_last_error"] == {
+            "code": "wechat_ip_not_allowed",
+            "at": moment.isoformat(),
+        }
+        assert row.meta["note"] == "keep"
+
+
+async def test_refresh_metrics_job_clears_failure_on_success(
+    worker_factory, monkeypatch
+):
+    from app import worker
+
+    success = {"denied": False, "fetched": 2, "matched": 1, "unmatched": 1}
+
+    async def fake_refresh(session, account, *, now, days=7):
+        return dict(success)
+
+    monkeypatch.setattr(worker, "refresh_account_metrics", fake_refresh)
+    async with worker_factory() as session:
+        account = PlatformAccount(
+            tenant_id=DEFAULT_TENANT_ID,
+            platform="wechat",
+            name="恢复号",
+            credential_enc="",
+            status="active",
+            meta={
+                "metrics_last_error": {
+                    "code": "wechat_ip_not_allowed",
+                    "at": "2026-12-01T00:00:00+00:00",
+                },
+                "note": "keep",
+            },
+        )
+        session.add(account)
+        await session.commit()
+        account_id = account.id
+
+    result = await worker.refresh_metrics_job(
+        None, session_factory=worker_factory
+    )
+
+    assert result == {str(account_id): success}
+    async with worker_factory() as session:
+        row = await session.get(PlatformAccount, account_id)
+        assert "metrics_last_error" not in row.meta
+        assert row.meta["note"] == "keep"
+
+
+async def test_refresh_metrics_job_clear_preserves_capability_mark(
+    worker_factory, monkeypatch
+):
+    from app import worker
+
+    async def fake_refresh(session, account, *, now, days=7):
+        row = await session.merge(account)
+        meta = dict(row.meta) if isinstance(row.meta, dict) else {}
+        meta["metrics_capability"] = "unavailable"
+        row.meta = meta
+        await session.commit()
+        return {"denied": True, "fetched": 0, "matched": 0, "unmatched": 0}
+
+    monkeypatch.setattr(worker, "refresh_account_metrics", fake_refresh)
+    async with worker_factory() as session:
+        account = PlatformAccount(
+            tenant_id=DEFAULT_TENANT_ID,
+            platform="wechat",
+            name="降权号",
+            credential_enc="",
+            status="active",
+            meta={
+                "metrics_capability": "available",
+                "metrics_last_error": {
+                    "code": "wechat_ip_not_allowed",
+                    "at": "2026-12-01T00:00:00+00:00",
+                },
+            },
+        )
+        session.add(account)
+        await session.commit()
+        account_id = account.id
+
+    await worker.refresh_metrics_job(None, session_factory=worker_factory)
+
+    async with worker_factory() as session:
+        row = await session.get(PlatformAccount, account_id)
+        # 清除旧失败标记不能把本次回收写入的停用标记覆盖回 available
+        assert row.meta["metrics_capability"] == "unavailable"
+        assert "metrics_last_error" not in row.meta
+
+
 # --- 公众号留言同步 cron ----------------------------------------------------
 
 

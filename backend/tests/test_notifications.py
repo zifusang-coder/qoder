@@ -334,6 +334,77 @@ async def test_notifications_include_unmatched_and_disabled(db_session):
     assert feed["counts"]["metrics_unmatched"] >= 1
 
 
+async def test_metrics_failure_item(db_session):
+    from app.models.publish import PlatformAccount
+    from app.services.notifications import collect_notifications
+
+    account = PlatformAccount(
+        tenant_id=DEFAULT_TENANT_ID,
+        platform="wechat",
+        name="失败号",
+        credential_enc="x",
+        status="active",
+        meta={
+            "metrics_last_error": {
+                "code": "wechat_ip_not_allowed",
+                "at": datetime.now(UTC).isoformat(),
+            }
+        },
+    )
+    db_session.add(account)
+    await db_session.commit()
+
+    feed = await collect_notifications(db_session, DEFAULT_TENANT_ID)
+    item = next(i for i in feed["items"] if i["source"] == "wechat")
+    assert item["severity"] == "error"
+    assert item["title"] == "公众号数据回收失败"
+    assert "白名单" in item["detail"]
+    assert item["href"] == "/analytics"
+    assert item["id"] == f"failure:{account.id}:wechat_ip_not_allowed"
+    assert feed["counts"]["failure"] >= 1
+
+
+async def test_metrics_failure_item_ignores_stale_and_malformed(db_session):
+    from app.models.publish import PlatformAccount
+    from app.services.notifications import collect_notifications
+
+    stale = (datetime.now(UTC) - timedelta(days=8)).isoformat()
+    db_session.add_all(
+        [
+            PlatformAccount(
+                tenant_id=DEFAULT_TENANT_ID,
+                platform="wechat",
+                name="过期号",
+                credential_enc="x",
+                status="active",
+                meta={
+                    "metrics_last_error": {
+                        "code": "wechat_rate_limited",
+                        "at": stale,
+                    }
+                },
+            ),
+            PlatformAccount(
+                tenant_id=DEFAULT_TENANT_ID,
+                platform="wechat",
+                name="坏时间号",
+                credential_enc="x",
+                status="active",
+                meta={
+                    "metrics_last_error": {
+                        "code": "wechat_metrics_failed",
+                        "at": "not-a-date",
+                    }
+                },
+            ),
+        ]
+    )
+    await db_session.commit()
+
+    feed = await collect_notifications(db_session, DEFAULT_TENANT_ID)
+    assert all(item["source"] != "wechat" for item in feed["items"])
+
+
 async def test_trend_source_failure_notification(db_session):
     from app.models.topic import TrendSourceHealth
     from app.services.notifications import collect_notifications

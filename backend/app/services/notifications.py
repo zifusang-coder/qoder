@@ -322,6 +322,56 @@ async def _failure_items(session: AsyncSession, tenant_id: str) -> list[dict]:
     return items
 
 
+WECHAT_ERROR_LABELS = {
+    "wechat_metrics_denied": "接口权限不足",
+    "wechat_ip_not_allowed": "IP 白名单未放行",
+    "wechat_rate_limited": "调用频率受限",
+    "wechat_metrics_failed": "接口调用失败",
+}
+
+
+async def _wechat_metrics_items(session: AsyncSession, tenant_id: str) -> list[dict]:
+    """公众号指标回收失败项：只展示固定文案与账号名，不回显 token/URL。"""
+    cutoff = datetime.now(UTC) - FAILURE_WINDOW
+    rows = (
+        await session.execute(
+            select(PlatformAccount).where(
+                PlatformAccount.tenant_id == tenant_id,
+                PlatformAccount.platform == "wechat",
+                PlatformAccount.status == "active",
+            )
+        )
+    ).scalars().all()
+    items: list[dict] = []
+    for account in rows:
+        meta = account.meta if isinstance(account.meta, dict) else {}
+        error = meta.get("metrics_last_error")
+        if not isinstance(error, dict):
+            continue
+        try:
+            at = datetime.fromisoformat(str(error.get("at")))
+        except ValueError:
+            continue
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=UTC)
+        if at < cutoff:
+            continue
+        code = str(error.get("code") or "")
+        items.append(
+            _item(
+                kind="failure",
+                source="wechat",
+                severity="error",
+                title="公众号数据回收失败",
+                detail=f"{account.name} · {WECHAT_ERROR_LABELS.get(code, code)}",
+                href="/analytics",
+                ref=f"{account.id}:{code}",
+                at=at,
+            )
+        )
+    return items
+
+
 def _sort_key(item: dict[str, Any]) -> str:
     return item["created_at"] or ""
 
@@ -522,6 +572,7 @@ async def collect_notifications(
     items.extend(await _topic_items(session, tenant_id))
     items.extend(await _unmatched_metrics_items(session, tenant_id))
     items.extend(await _metrics_disabled_items(session, tenant_id))
+    items.extend(await _wechat_metrics_items(session, tenant_id))
     items.extend(await _trend_source_items(session))
     if include_ops:
         items.extend(await _ops_items())

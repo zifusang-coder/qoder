@@ -64,7 +64,11 @@ from app.services.publish import (
 )
 from app.services.trends import sync_trends
 from app.services.wechat_articles import account_sync_lock, sync_recent_articles
-from app.services.wechat_metrics import refresh_account_metrics
+from app.services.wechat_metrics import (
+    WechatMetricsError,
+    map_wechat_error,
+    refresh_account_metrics,
+)
 from app.skills.registry import SkillRegistry, get_registry
 from app.storage import StorageBackend, get_storage
 from app.workflow import lifecycle
@@ -1289,6 +1293,39 @@ async def refresh_trends_job(
     return result
 
 
+async def _record_metrics_error(
+    session: AsyncSession, account, code: str, moment: datetime
+) -> None:
+    """把可操作的回收错误写进账号 meta，供通知中心与分析页展示。
+
+    账号可能来自另一个已关闭的会话，按主键在当前会话重新加载；meta 先
+    拷贝再改，避免 committed_state 共享对象导致 UPDATE 不发。
+    """
+    row = await session.get(PlatformAccount, account.id)
+    if row is None:
+        return
+    meta = dict(row.meta) if isinstance(row.meta, dict) else {}
+    meta["metrics_last_error"] = {"code": code, "at": moment.isoformat()}
+    row.meta = meta
+    await session.commit()
+
+
+async def _clear_metrics_error(session: AsyncSession, account) -> None:
+    """回收成功后清除失败标记；没有标记时不发起多余的 UPDATE。
+
+    按主键重新加载而不是 merge 传入实例：``refresh_account_metrics`` 可能
+    已在同一会话内更新 meta（例如 denied 停用标记），merge 旧实例会把它
+    覆盖回去。
+    """
+    row = await session.get(PlatformAccount, account.id)
+    if row is None:
+        return
+    meta = dict(row.meta) if isinstance(row.meta, dict) else {}
+    if meta.pop("metrics_last_error", None) is not None:
+        row.meta = meta
+        await session.commit()
+
+
 async def refresh_metrics_job(
     _ctx: dict | None = None,
     *,
@@ -1318,10 +1355,25 @@ async def refresh_metrics_job(
                 continue
             try:
                 result = await refresh_account_metrics(session, account, now=moment)
+            except WechatMetricsError as exc:
+                mapped = map_wechat_error(exc)
+                await _record_metrics_error(session, account, mapped.code, moment)
+                await report_failure(
+                    kind="wechat_metrics",
+                    resource_id=str(account.id),
+                    tenant_id=account.tenant_id,
+                    error_code=mapped.code,
+                )
+                summary[str(account.id)] = {
+                    "ok": False,
+                    "error_code": mapped.code,
+                }
+                continue
             except Exception:
                 logger.exception("公众号数据回收失败 account=%s", account.id)
                 await session.rollback()
                 continue
+            await _clear_metrics_error(session, account)
             summary[str(account.id)] = result
     if summary:
         logger.info("公众号数据回收完成：%s 个账号", len(summary))

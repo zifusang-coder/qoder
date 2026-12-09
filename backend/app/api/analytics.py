@@ -1,5 +1,5 @@
 import uuid
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Annotated
 
 import jsonschema
@@ -13,8 +13,9 @@ from app.db import get_session
 from app.errors import AppError
 from app.models.analytics import AnalyticsImportProfile, AnalyticsUnmatchedArticle
 from app.models.project import Content, Project
+from app.models.publish import PlatformAccount
 from app.models.user import User
-from app.permissions import editor_access, viewer_access
+from app.permissions import admin_access, editor_access, viewer_access
 from app.services.analytics import (
     import_csv,
     latest_snapshots,
@@ -24,7 +25,12 @@ from app.services.analytics import (
 from app.services.analytics_insights import collect_insights
 from app.services.audit import record_best_effort
 from app.services.postmortem import generate_postmortem
-from app.services.wechat_metrics import assign_unmatched
+from app.services.wechat_metrics import (
+    WechatMetricsError,
+    assign_unmatched,
+    map_wechat_error,
+    refresh_account_metrics,
+)
 from app.skills.manifest import ManifestError
 from app.skills.registry import SkillRegistry, get_registry
 from app.skills.runner import ScriptError
@@ -614,3 +620,108 @@ async def assign_unmatched_article(
         request=request,
     )
     return _unmatched_out(row)
+
+
+class RefreshIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    account_id: uuid.UUID | None = None
+
+
+class RefreshResult(BaseModel):
+    account_id: str
+    ok: bool
+    fetched: int = 0
+    matched: int = 0
+    unmatched: int = 0
+    denied: bool = False
+    error_code: str | None = None
+
+
+async def _clear_metrics_failure(session: AsyncSession, account: PlatformAccount) -> None:
+    """手动刷新成功后清除失败标记；按主键重载避免覆盖本次回收写入的 meta。"""
+    row = await session.get(PlatformAccount, account.id)
+    if row is None:
+        return
+    meta = dict(row.meta) if isinstance(row.meta, dict) else {}
+    if meta.pop("metrics_last_error", None) is not None:
+        row.meta = meta
+        await session.commit()
+
+
+@router.post("/refresh", response_model=list[RefreshResult])
+async def refresh_metrics(
+    request: Request,
+    payload: RefreshIn | None = None,
+    user: User = Depends(admin_access),  # noqa: B008
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> list[RefreshResult]:
+    """手动触发公众号指标回收；空 body 刷新本租户全部活跃公众号账号。
+
+    指定账号失败直接抛出映射后的错误（409/429/502）；批量刷新时单账号
+    失败只体现在该账号结果里，不阻断其余账号。
+    """
+    account_id = payload.account_id if payload is not None else None
+    query = select(PlatformAccount).where(
+        PlatformAccount.tenant_id == user.tenant_id,
+        PlatformAccount.platform == "wechat",
+        PlatformAccount.status == "active",
+    )
+    if account_id is not None:
+        query = query.where(PlatformAccount.id == account_id)
+    accounts = (await session.execute(query)).scalars().all()
+    if account_id is not None and not accounts:
+        raise AppError("account_not_found", "公众号账号不存在", 404)
+    results: list[RefreshResult] = []
+    now = datetime.now(UTC)
+    for account in accounts:
+        target_id = str(account.id)
+        try:
+            data = await refresh_account_metrics(session, account, now=now)
+        except WechatMetricsError as exc:
+            mapped = map_wechat_error(exc)
+            if account_id is not None:
+                raise mapped from None
+            # 业务错误发生在任何写入之前，不回滚：避免把调用方会话中
+            # 已加载的账号对象整体过期。
+            results.append(
+                RefreshResult(
+                    account_id=target_id, ok=False, error_code=mapped.code
+                )
+            )
+            continue
+        except Exception:  # noqa: BLE001 - 单账号失败不阻断整批刷新
+            await session.rollback()
+            results.append(
+                RefreshResult(
+                    account_id=target_id,
+                    ok=False,
+                    error_code="wechat_metrics_failed",
+                )
+            )
+            continue
+        await _clear_metrics_failure(session, account)
+        results.append(
+            RefreshResult(
+                account_id=target_id,
+                ok=True,
+                fetched=data["fetched"],
+                matched=data["matched"],
+                unmatched=data["unmatched"],
+                denied=data["denied"],
+            )
+        )
+    await record_best_effort(
+        session,
+        tenant_id=user.tenant_id,
+        action="analytics.refresh",
+        actor=user,
+        resource_type="analytics",
+        resource_id=str(account_id or "all"),
+        detail={
+            "account_id": str(account_id) if account_id is not None else None,
+            "all": account_id is None,
+        },
+        request=request,
+    )
+    return results

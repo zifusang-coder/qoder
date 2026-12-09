@@ -14,6 +14,7 @@ from app.models.analytics import AnalyticsSnapshot, AnalyticsUnmatchedArticle
 from app.models.audit import AuditLog
 from app.models.base import DEFAULT_TENANT_ID
 from app.models.project import Content, Project
+from app.models.publish import PlatformAccount
 from app.models.user import User
 from app.security import encrypt_secret
 from app.services.wechat_metrics import (
@@ -724,6 +725,89 @@ async def test_metrics_test_only_wechat(client, db_session):
     await db_session.commit()
     resp = await client.post(f"/api/accounts/{account.id}/metrics-test")
     assert resp.status_code == 409
+
+
+@respx.mock
+async def test_analytics_refresh_reports_error_codes(client, db_session):
+    account = await _wechat_account(db_session)
+    respx.post(TOKEN_URL).mock(return_value=Response(200, json={"access_token": "T0"}))
+    respx.get(SUMMARY_URL).mock(
+        return_value=Response(200, json={"errcode": 40164, "errmsg": "ip"})
+    )
+    all_resp = await client.post("/api/analytics/refresh", json={})
+    assert all_resp.status_code == 200
+    assert all_resp.json()[0]["ok"] is False
+    assert all_resp.json()[0]["error_code"] == "wechat_ip_not_allowed"
+    one = await client.post(
+        "/api/analytics/refresh", json={"account_id": str(account.id)}
+    )
+    assert one.status_code == 409
+    assert one.json()["code"] == "wechat_ip_not_allowed"
+
+
+@pytest.mark.parametrize(
+    ("errcode", "status", "code"),
+    [
+        (40164, 409, "wechat_ip_not_allowed"),
+        (45009, 429, "wechat_rate_limited"),
+        (99999, 502, "wechat_metrics_failed"),
+    ],
+)
+@respx.mock
+async def test_analytics_refresh_single_account_maps_errors(
+    client, db_session, errcode, status, code
+):
+    account = await _wechat_account(db_session)
+    respx.post(TOKEN_URL).mock(return_value=Response(200, json={"access_token": "T0"}))
+    respx.get(SUMMARY_URL).mock(
+        return_value=Response(200, json={"errcode": errcode, "errmsg": "x"})
+    )
+    resp = await client.post(
+        "/api/analytics/refresh", json={"account_id": str(account.id)}
+    )
+    assert resp.status_code == status
+    assert resp.json()["code"] == code
+
+
+async def test_analytics_refresh_cross_tenant_account_404(client, db_session):
+    other = PlatformAccount(
+        tenant_id=str(uuid.uuid4()),
+        platform="wechat",
+        name="他人号",
+        credential_enc=encrypt_secret(json.dumps({"app_id": "a", "app_secret": "s"})),
+        status="active",
+        meta={},
+    )
+    db_session.add(other)
+    await db_session.commit()
+    resp = await client.post(
+        "/api/analytics/refresh", json={"account_id": str(other.id)}
+    )
+    assert resp.status_code == 404
+    assert resp.json()["code"] == "account_not_found"
+
+
+async def test_refresh_requires_admin(client, db_session):
+    viewer = User(
+        id=uuid.uuid4(),
+        tenant_id=DEFAULT_TENANT_ID,
+        email="v-refresh@local",
+        password_hash="x",
+        display_name="V",
+        role="viewer",
+        is_active=True,
+        must_change_password=False,
+        is_platform_admin=False,
+        token_version=0,
+    )
+    db_session.add(viewer)
+    await db_session.commit()
+    app.dependency_overrides[get_current_user] = lambda: viewer
+    try:
+        resp = await client.post("/api/analytics/refresh", json={})
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+    assert resp.status_code == 403
 
 
 async def test_unmatched_permissions(client, db_session):

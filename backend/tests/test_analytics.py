@@ -1,6 +1,9 @@
+import json
 import uuid
 from datetime import date, timedelta
 
+import respx
+from httpx import Response
 from sqlalchemy import func, select
 
 from app.api.analytics import MAX_CSV_BYTES
@@ -1123,3 +1126,104 @@ async def test_unmatched_article_tenant_isolation(db_session):
     ).scalars().all()
     assert len(rows) == 1
     assert rows[0].metrics == {"views": 10}
+
+
+@respx.mock
+async def test_analytics_refresh_clears_error_and_audits(client, db_session):
+    import json as json_mod
+
+    from app.models.audit import AuditLog
+    from app.models.publish import PlatformAccount
+    from app.security import encrypt_secret
+    from app.services.wechat_metrics import SUMMARY_URL, TOKEN_URL, TOTAL_URL
+
+    account = PlatformAccount(
+        tenant_id=DEFAULT_TENANT_ID,
+        platform="wechat",
+        name="主号",
+        credential_enc=encrypt_secret(
+            json_mod.dumps({"app_id": "a", "app_secret": "s"})
+        ),
+        status="active",
+        meta={
+            "metrics_last_error": {
+                "code": "wechat_ip_not_allowed",
+                "at": "2026-12-01T00:00:00+00:00",
+            },
+            "note": "keep",
+        },
+    )
+    db_session.add(account)
+    await db_session.commit()
+    respx.post(TOKEN_URL).mock(
+        return_value=Response(200, json={"access_token": "T0"})
+    )
+    respx.get(SUMMARY_URL).mock(return_value=Response(200, json={"list": []}))
+    respx.get(TOTAL_URL).mock(return_value=Response(200, json={"list": []}))
+
+    resp = await client.post(
+        "/api/analytics/refresh", json={"account_id": str(account.id)}
+    )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body == [
+        {
+            "account_id": str(account.id),
+            "ok": True,
+            "fetched": 0,
+            "matched": 0,
+            "unmatched": 0,
+            "denied": False,
+            "error_code": None,
+        }
+    ]
+    await db_session.refresh(account)
+    assert "metrics_last_error" not in account.meta
+    assert account.meta["note"] == "keep"
+
+    audit = (
+        await db_session.execute(
+            select(AuditLog).where(AuditLog.action == "analytics.refresh")
+        )
+    ).scalars().one()
+    assert audit.resource_id == str(account.id)
+    assert audit.detail == {"account_id": str(account.id), "all": False}
+
+
+@respx.mock
+async def test_analytics_refresh_all_audits_all_flag(client, db_session):
+    from app.models.audit import AuditLog
+    from app.models.publish import PlatformAccount
+    from app.security import encrypt_secret
+    from app.services.wechat_metrics import SUMMARY_URL, TOKEN_URL, TOTAL_URL
+
+    db_session.add(
+        PlatformAccount(
+            tenant_id=DEFAULT_TENANT_ID,
+            platform="wechat",
+            name="主号",
+            credential_enc=encrypt_secret(
+                json.dumps({"app_id": "a", "app_secret": "s"})
+            ),
+            status="active",
+            meta={},
+        )
+    )
+    await db_session.commit()
+    respx.post(TOKEN_URL).mock(
+        return_value=Response(200, json={"access_token": "T0"})
+    )
+    respx.get(SUMMARY_URL).mock(return_value=Response(200, json={"list": []}))
+    respx.get(TOTAL_URL).mock(return_value=Response(200, json={"list": []}))
+
+    resp = await client.post("/api/analytics/refresh", json={})
+
+    assert resp.status_code == 200
+    audit = (
+        await db_session.execute(
+            select(AuditLog).where(AuditLog.action == "analytics.refresh")
+        )
+    ).scalars().one()
+    assert audit.resource_id == "all"
+    assert audit.detail == {"account_id": None, "all": True}
